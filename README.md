@@ -5,9 +5,7 @@
 [![Build and Release](https://github.com/DexterWoo/SQLite3.NativeAssets/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/DexterWoo/SQLite3.NativeAssets/actions/workflows/build-and-release.yml)
 [![License: Unlicense / Public Domain](https://img.shields.io/badge/License-Public%20Domain%20%2F%20Unlicense-blue.svg)](LICENSE)
 
-Cross-platform native SQLite (`e_sqlite3`) binaries packaged for .NET, automatically synchronized with upstream [sqlite.org](https://sqlite.org/) releases.
-
-Compatible with **System.Data.SQLite 2.0+**, **SQLitePCLRaw**, and **Microsoft.Data.Sqlite**.
+Cross-platform native SQLite (`e_sqlite3`) NuGet package — a drop-in, always-up-to-date alternative to `SourceGear.sqlite3` for **System.Data.SQLite 2.0+** and **SQLitePCLRaw** (`Microsoft.Data.Sqlite`), automatically synchronized with upstream [sqlite.org](https://sqlite.org/) releases.
 
 ## Installation
 

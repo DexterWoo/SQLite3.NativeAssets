@@ -3,11 +3,13 @@
   <metadata>
     <id>$id$</id>
     <version>$version$</version>
+    <title>SQLite3.NativeAssets</title>
     <authors>DexterWoo</authors>
     <license type="file">LICENSE.txt</license>
     <readme>README.md</readme>
     <projectUrl>https://github.com/DexterWoo/SQLite3.NativeAssets</projectUrl>
-    <repository type="git" url="https://github.com/DexterWoo/SQLite3.NativeAssets.git" />
+    $repository$
+    <releaseNotes>https://github.com/DexterWoo/SQLite3.NativeAssets/releases/tag/v$version$</releaseNotes>
     <copyright>SQLite is in the Public Domain</copyright>
     <description>Cross-platform native SQLite $sqliteVersion$ binaries (e_sqlite3) for .NET, compatible with System.Data.SQLite 2.0+ and SQLitePCLRaw / Microsoft.Data.Sqlite. Windows binaries are repackaged directly from official sqlite.org prebuilt DLLs (SHA3-256 verified); other platforms are built from the matching official sqlite.org amalgamation with aligned compile options.</description>
     <tags>sqlite sqlite3 e_sqlite3 native runtimes system.data.sqlite sqlitepclraw microsoft.data.sqlite cross-platform</tags>

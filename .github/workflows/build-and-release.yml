@@ -47,6 +47,10 @@ on:
       NUGET_API_KEY:
         required: false
 
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -56,6 +60,7 @@ env:
 jobs:
   resolve-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       sqlite_version: ${{ steps.resolve.outputs.sqlite_version }}
       package_version: ${{ steps.resolve.outputs.package_version }}
@@ -68,7 +73,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Resolve SQLite and NuGet versions
+      - name: Resolve and validate SQLite and NuGet versions
         id: resolve
         shell: bash
         env:
@@ -86,10 +91,12 @@ jobs:
           release="false"
 
           if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
-            raw_tag="${REF_NAME#v}"
-            IFS='.' read -r v1 v2 v3 v4 <<< "$raw_tag"
-            sqlite_ver="${v1}.${v2}.${v3}"
-            pkg_rev="${v4:-}"
+            if [[ ! "$REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(\.([0-9]+))?$ ]]; then
+              echo "::error::Invalid release tag '$REF_NAME'. Expected v<major>.<minor>.<patch>[.<rev>]."
+              exit 1
+            fi
+            sqlite_ver="${BASH_REMATCH[1]}"
+            pkg_rev="${BASH_REMATCH[3]:-}"
             publish="true"
             release="true"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "workflow_call" ]]; then
@@ -99,6 +106,16 @@ jobs:
 
           if [[ -z "$sqlite_ver" ]]; then
             sqlite_ver="$(python3 scripts/sqlite_upstream.py latest)"
+          fi
+
+          if [[ ! "$sqlite_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid SQLite version '$sqlite_ver'. Expected <major>.<minor>.<patch>."
+            exit 1
+          fi
+
+          if [[ -n "$pkg_rev" && ! "$pkg_rev" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid package_revision '$pkg_rev'. Expected an integer."
+            exit 1
           fi
 
           if [[ -n "$pkg_rev" ]]; then
@@ -116,6 +133,7 @@ jobs:
   fetch-windows:
     needs: resolve-version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -138,6 +156,7 @@ jobs:
   build-linux:
     needs: resolve-version
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -164,6 +183,7 @@ jobs:
   build-android:
     needs: resolve-version
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -186,6 +206,7 @@ jobs:
   build-apple:
     needs: resolve-version
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -208,6 +229,7 @@ jobs:
   build-wasm:
     needs: resolve-version
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -254,6 +276,7 @@ jobs:
       - build-apple
       - build-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -278,6 +301,7 @@ jobs:
             --package-id "${{ env.PACKAGE_ID }}" \
             --sqlite-version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
+            --commit "${{ github.sha }}" \
             --artifacts artifacts \
             --output dist \
             --require-all
@@ -295,6 +319,7 @@ jobs:
 
   verify:
     needs: [resolve-version, pack]
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -302,6 +327,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
       - uses: actions/setup-dotnet@v6
         with:
@@ -313,20 +342,187 @@ jobs:
           name: nuget-package
           path: dist
 
-      - name: Run SmokeTest against built .nupkg
+      - name: Verify net8.0 default, Single, and None copy modes
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $pkgId = "${{ env.PACKAGE_ID }}"
+          $pkgVer = "${{ needs.resolve-version.outputs.package_version }}"
+          $sqlVer = "${{ needs.resolve-version.outputs.sqlite_version }}"
           $distPath = (Resolve-Path "dist").Path
           $pkgCache = Join-Path (Get-Location) "work/nuget-cache"
+
+          function Get-SqliteOutputs($dir) {
+            $root = (Resolve-Path $dir).Path
+            Get-ChildItem $dir -Recurse -File -Filter "*sqlite3*" | ForEach-Object {
+              $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+            } | Sort-Object
+          }
+
           dotnet restore tests/SmokeTest/SmokeTest.csproj `
             --packages $pkgCache `
             -p:RestoreAdditionalProjectSources=$distPath `
-            -p:NativePackageId=${{ env.PACKAGE_ID }} `
-            -p:NativePackageVersion=${{ needs.resolve-version.outputs.package_version }}
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore failed" }
+
+          # 1. Default Auto on net8.0
           dotnet run --no-restore --project tests/SmokeTest/SmokeTest.csproj `
-            -p:NativePackageId=${{ env.PACKAGE_ID }} `
-            -p:NativePackageVersion=${{ needs.resolve-version.outputs.package_version }} `
-            -- "${{ needs.resolve-version.outputs.sqlite_version }}"
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer `
+            -- $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "Default net8.0 SmokeTest failed" }
+
+          # 2. CopyMode=Single on net8.0
+          $outSingle = "work/out-single"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj `
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer `
+            -p:SQLite3NativeCopyMode=Single `
+            -o $outSingle
+          if ($LASTEXITCODE -ne 0) { throw "Single build failed" }
+          $singleFiles = @(Get-SqliteOutputs $outSingle)
+          $expectedName = if ($IsWindows) { "e_sqlite3.dll" } elseif ($IsMacOS) { "libe_sqlite3.dylib" } else { "libe_sqlite3.so" }
+          if ($singleFiles.Count -ne 1 -or $singleFiles[0] -ne $expectedName) {
+            throw "Expected only '$expectedName' in Single mode, got: $($singleFiles -join ', ')"
+          }
+          dotnet (Join-Path $outSingle "SmokeTest.dll") $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "Single SmokeTest run failed" }
+
+          # 3. CopyMode=None on net8.0
+          $outNone = "work/out-none"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj `
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer `
+            -p:SQLite3NativeCopyMode=None `
+            -o $outNone
+          if ($LASTEXITCODE -ne 0) { throw "None build failed" }
+          $noneFiles = @(Get-SqliteOutputs $outNone)
+          if ($noneFiles.Count -ne 0) {
+            throw "Expected 0 native sqlite3 files in None mode, got: $($noneFiles -join ', ')"
+          }
+
+      - name: Verify Windows .NET Framework AnyCPU/x86/x64 and RID filtering
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgId = "${{ env.PACKAGE_ID }}"
+          $pkgVer = "${{ needs.resolve-version.outputs.package_version }}"
+          $sqlVer = "${{ needs.resolve-version.outputs.sqlite_version }}"
+          $distPath = (Resolve-Path "dist").Path
+          $pkgCache = Join-Path (Get-Location) "work/nuget-cache-win"
+
+          function Get-SqliteOutputs($dir) {
+            $root = (Resolve-Path $dir).Path
+            Get-ChildItem $dir -Recurse -File -Filter "*sqlite3*" | ForEach-Object {
+              $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+            } | Sort-Object
+          }
+
+          # 4. net48 AnyCPU (default Auto -> ArchFolders, 64-bit)
+          dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net48 AnyCPU failed" }
+          $outAnyCpu = "work/out-net48-anycpu"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -p:Prefer32Bit=false -o $outAnyCpu
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 AnyCPU failed" }
+          $anyCpuFiles = @(Get-SqliteOutputs $outAnyCpu)
+          $expectedArch = @("arm64/e_sqlite3.dll", "x64/e_sqlite3.dll", "x86/e_sqlite3.dll")
+          if (($anyCpuFiles -join ',') -ne ($expectedArch -join ',')) {
+            throw "Expected ArchFolders '$($expectedArch -join ', ')', got '$($anyCpuFiles -join ', ')'"
+          }
+          & ".\$outAnyCpu\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 AnyCPU SmokeTest failed" }
+
+          # 5. net48 Platform=x86 + CopyMode=All (true 32-bit process with ArchFolders)
+          dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:Platform=x86 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net48 x86 failed" }
+          $outX86 = "work/out-net48-x86-all"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:Platform=x86 -p:SQLite3NativeCopyMode=All -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outX86
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 x86 failed" }
+          $x86Files = @(Get-SqliteOutputs $outX86)
+          if (($x86Files -join ',') -ne ($expectedArch -join ',')) {
+            throw "Expected ArchFolders for x86 All mode, got '$($x86Files -join ', ')'"
+          }
+          & ".\$outX86\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 x86 SmokeTest failed" }
+
+          # 6. net48 Platform=x64 (default Auto -> Flat)
+          dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:Platform=x64 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net48 x64 failed" }
+          $outX64 = "work/out-net48-x64"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:Platform=x64 -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outX64
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 x64 failed" }
+          $x64Files = @(Get-SqliteOutputs $outX64)
+          if ($x64Files.Count -ne 1 -or $x64Files[0] -ne "e_sqlite3.dll") {
+            throw "Expected single root e_sqlite3.dll for net48 x64, got '$($x64Files -join ', ')'"
+          }
+          & ".\$outX64\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 x64 SmokeTest failed" }
+
+          # 7. net8.0 + SQLite3NativeRids=win-x64|linux-x64
+          dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net8.0 for RID filter failed" }
+          $outRids = "work/out-net8-rids"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer "-p:SQLite3NativeRids=win-x64|linux-x64" -o $outRids
+          if ($LASTEXITCODE -ne 0) { throw "Build net8.0 RID filter failed" }
+          $ridFiles = @(Get-SqliteOutputs $outRids)
+          $expectedRids = @("runtimes/linux-x64/native/libe_sqlite3.so", "runtimes/win-x64/native/e_sqlite3.dll")
+          if (($ridFiles -join ',') -ne ($expectedRids -join ',')) {
+            throw "Expected filtered RIDs '$($expectedRids -join ', ')', got '$($ridFiles -join ', ')'"
+          }
+          & ".\$outRids\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net8.0 RID filter SmokeTest failed" }
+
+          # 8. net8.0 -r win-x64 + SQLite3NativeLayout=Runtimes (regression check)
+          dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -r win-x64 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net8.0 -r win-x64 failed" }
+          $outRidLayout = "work/out-net8-rid-layout"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -r win-x64 -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -p:SQLite3NativeLayout=Runtimes -o $outRidLayout
+          if ($LASTEXITCODE -ne 0) { throw "Build net8.0 -r win-x64 layout failed" }
+          $ridLayoutFiles = @(Get-SqliteOutputs $outRidLayout)
+          if ($ridLayoutFiles.Count -ne 1 -or $ridLayoutFiles[0] -ne "runtimes/win-x64/native/e_sqlite3.dll") {
+            throw "Expected ONLY 'runtimes/win-x64/native/e_sqlite3.dll', got '$($ridLayoutFiles -join ', ')'"
+          }
+          & ".\$outRidLayout\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net8.0 -r win-x64 SmokeTest failed" }
+
+      - name: Inspect Linux ELF SONAME and glibc symbol floor
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          nupkg="dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
+          mkdir -p work/abi-linux
+          unzip -q -o "$nupkg" "runtimes/linux-x64/native/libe_sqlite3.so" -d work/abi-linux
+          so="work/abi-linux/runtimes/linux-x64/native/libe_sqlite3.so"
+          readelf -d "$so" | grep -E "SONAME.*\[libe_sqlite3\.so\]"
+          readelf --version-info "$so" | python3 -c '
+          import re, sys
+          data = sys.stdin.read()
+          versions = [
+              (int(m[0]), int(m[1]), int(m[2] or 0))
+              for m in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", data)
+          ]
+          if not versions:
+              raise SystemExit("No GLIBC_* symbol versions found")
+          max_ver = max(versions)
+          print(f"Max GLIBC symbol version: {max_ver}")
+          if max_ver > (2, 17, 0):
+              raise SystemExit(f"GLIBC requirement {max_ver} exceeds 2.17 floor")
+          '
+
+      - name: Inspect macOS dylib install_name
+        if: matrix.os == 'macos-15'
+        run: |
+          set -euo pipefail
+          nupkg="dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
+          mkdir -p work/abi-macos
+          unzip -q -o "$nupkg" "runtimes/osx-arm64/native/libe_sqlite3.dylib" "runtimes/osx-x64/native/libe_sqlite3.dylib" -d work/abi-macos
+          for arch in osx-arm64 osx-x64; do
+            dylib="work/abi-macos/runtimes/${arch}/native/libe_sqlite3.dylib"
+            otool -D "$dylib"
+            otool -D "$dylib" | grep -q "^@rpath/libe_sqlite3\.dylib$"
+          done
 
   publish:
     needs: [resolve-version, pack, verify]
@@ -334,6 +530,7 @@ jobs:
       github.event_name != 'pull_request' &&
       (needs.resolve-version.outputs.publish_nuget == 'true' || needs.resolve-version.outputs.create_release == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write

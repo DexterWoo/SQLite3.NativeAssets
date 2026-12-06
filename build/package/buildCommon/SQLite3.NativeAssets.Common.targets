@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <!--
+      Supported modes (SQLite3NativeCopyMode):
+        Auto        : Default. .NET 5+ uses SDK defaults unless SQLite3NativeRids or SQLite3NativeLayout is set;
+                      .NET Framework copies a single DLL for concrete x86/x64/ARM64 builds, or all Windows RIDs
+                      under x64/, x86/, arm64/ (ArchFolders) for AnyCPU builds.
+        Single      : Copy only the single matching target RID (alias: RuntimeOnly).
+        RuntimeOnly : Alias for Single.
+        All         : Copy multiple architectures side-by-side (all Windows RIDs on .NET Framework, or all
+                      available/specified RIDs on .NET 5+).
+        None        : Disable automatic copying of SQLite3.NativeAssets native binaries.
+
+      Supported layouts (SQLite3NativeLayout):
+        Auto        : Flat for single-RID builds on .NET Framework or Single mode; ArchFolders for multi-RID
+                      builds on .NET Framework; Runtimes for multi-RID builds on .NET 5+.
+        Runtimes    : runtimes/<rid>/native/<file>
+        Flat        : <file> directly in output root (single RID only)
+        ArchFolders : x64/e_sqlite3.dll, x86/e_sqlite3.dll, arm64/e_sqlite3.dll (non-Windows falls back to Runtimes)
+
+      Optional RID filter (SQLite3NativeRids):
+        Semicolon-separated list of RIDs, e.g. "win-x64;win-x86" or "win-x64;linux-x64;osx-arm64".
+    -->
+    <SQLite3NativeCopyMode Condition="'$(SQLite3NativeCopyMode)' == ''">Auto</SQLite3NativeCopyMode>
+    <SQLite3NativeLayout Condition="'$(SQLite3NativeLayout)' == ''">Auto</SQLite3NativeLayout>
+    <_SQLite3NativePackageRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_SQLite3NativePackageRoot>
+    <_SQLite3NativeRuntimesDir>$(_SQLite3NativePackageRoot)\runtimes\</_SQLite3NativeRuntimesDir>
+  </PropertyGroup>
+
+  <Target Name="_SQLite3NativeAssetsResolvePolicy"
+          AfterTargets="ResolvePackageAssets;ResolveAssemblyReferences"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish">
+    <PropertyGroup>
+      <_SQLite3Mode>$(SQLite3NativeCopyMode.Trim().ToLowerInvariant())</_SQLite3Mode>
+      <_SQLite3Mode Condition="'$(_SQLite3Mode)' == 'runtimeonly'">single</_SQLite3Mode>
+      <_SQLite3Layout>$(SQLite3NativeLayout.Trim().ToLowerInvariant())</_SQLite3Layout>
+      <_SQLite3IsNetFx>false</_SQLite3IsNetFx>
+      <_SQLite3IsNetFx Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'">true</_SQLite3IsNetFx>
+      <_SQLite3NormPlatform>$(Platform.Replace(' ', '').ToLowerInvariant())</_SQLite3NormPlatform>
+      <_SQLite3NormPlatformTarget>$(PlatformTarget.Replace(' ', '').ToLowerInvariant())</_SQLite3NormPlatformTarget>
+      <_SQLite3IsAnyCpu>false</_SQLite3IsAnyCpu>
+      <_SQLite3IsAnyCpu Condition="'$(_SQLite3NormPlatform)' == '' OR '$(_SQLite3NormPlatform)' == 'anycpu'">true</_SQLite3IsAnyCpu>
+
+      <!-- Determine whether this target should override NuGet/SDK default native copy items -->
+      <_SQLite3ShouldOverride>false</_SQLite3ShouldOverride>
+      <_SQLite3ShouldOverride Condition="'$(_SQLite3Mode)' != 'auto'">true</_SQLite3ShouldOverride>
+      <_SQLite3ShouldOverride Condition="'$(SQLite3NativeRids)' != ''">true</_SQLite3ShouldOverride>
+      <_SQLite3ShouldOverride Condition="'$(_SQLite3Layout)' != 'auto'">true</_SQLite3ShouldOverride>
+      <_SQLite3ShouldOverride Condition="'$(_SQLite3IsNetFx)' == 'true'">true</_SQLite3ShouldOverride>
+    </PropertyGroup>
+
+    <Error
+      Condition="'$(_SQLite3Mode)' != 'auto' AND '$(_SQLite3Mode)' != 'single' AND '$(_SQLite3Mode)' != 'all' AND '$(_SQLite3Mode)' != 'none'"
+      Text="Invalid SQLite3NativeCopyMode '$(SQLite3NativeCopyMode)'. Supported values: Auto, Single, RuntimeOnly, All, None." />
+    <Error
+      Condition="'$(_SQLite3Layout)' != 'auto' AND '$(_SQLite3Layout)' != 'runtimes' AND '$(_SQLite3Layout)' != 'flat' AND '$(_SQLite3Layout)' != 'archfolders'"
+      Text="Invalid SQLite3NativeLayout '$(SQLite3NativeLayout)'. Supported values: Auto, Runtimes, Flat, ArchFolders." />
+
+    <!-- Remove default NuGet-injected native items for SQLite3.NativeAssets when overriding -->
+    <ItemGroup Condition="'$(_SQLite3ShouldOverride)' == 'true'">
+      <RuntimeCopyLocalItems Remove="@(RuntimeCopyLocalItems)"
+                             Condition="'%(RuntimeCopyLocalItems.NuGetPackageId)' == 'SQLite3.NativeAssets' AND '%(RuntimeCopyLocalItems.AssetType)' == 'native'" />
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)"
+                                    Condition="'%(RuntimeTargetsCopyLocalItems.NuGetPackageId)' == 'SQLite3.NativeAssets' AND '%(RuntimeTargetsCopyLocalItems.AssetType)' == 'native'" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)"
+                            Condition="'%(NativeCopyLocalItems.NuGetPackageId)' == 'SQLite3.NativeAssets'" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(ResolvedFileToPublish.NuGetPackageId)' == 'SQLite3.NativeAssets' AND '%(ResolvedFileToPublish.AssetType)' == 'native'" />
+    </ItemGroup>
+
+    <!-- Resolve host/current single RID for Single mode or concrete .NET Framework platforms -->
+    <PropertyGroup Condition="'$(_SQLite3ShouldOverride)' == 'true' AND '$(_SQLite3Mode)' != 'none'">
+      <_SQLite3HostArch>$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())</_SQLite3HostArch>
+      <_SQLite3WinHostRid>win-x64</_SQLite3WinHostRid>
+      <_SQLite3WinHostRid Condition="'$(_SQLite3HostArch)' == 'x86'">win-x86</_SQLite3WinHostRid>
+      <_SQLite3WinHostRid Condition="'$(_SQLite3HostArch)' == 'arm64'">win-arm64</_SQLite3WinHostRid>
+
+      <!-- Determine current single target RID -->
+      <_SQLite3SingleRid></_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3IsNetFx)' == 'true' AND '$(_SQLite3NormPlatform)' == 'x86'">win-x86</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3IsNetFx)' == 'true' AND '$(_SQLite3NormPlatform)' == 'x64'">win-x64</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3IsNetFx)' == 'true' AND '$(_SQLite3NormPlatform)' == 'arm64'">win-arm64</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(_SQLite3IsNetFx)' == 'true' AND '$(Prefer32Bit)' == 'true'">win-x86</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(_SQLite3IsNetFx)' == 'true'">$(_SQLite3WinHostRid)</_SQLite3SingleRid>
+
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(OS)' == 'Windows_NT' AND '$(_SQLite3NormPlatformTarget)' == 'x86'">win-x86</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(OS)' == 'Windows_NT' AND '$(_SQLite3NormPlatformTarget)' == 'x64'">win-x64</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(OS)' == 'Windows_NT' AND '$(_SQLite3NormPlatformTarget)' == 'arm64'">win-arm64</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(NETCoreSdkRuntimeIdentifier)' != ''">$(NETCoreSdkRuntimeIdentifier)</_SQLite3SingleRid>
+      <_SQLite3SingleRid Condition="'$(_SQLite3SingleRid)' == '' AND '$(OS)' == 'Windows_NT'">$(_SQLite3WinHostRid)</_SQLite3SingleRid>
+
+      <!-- Resolve effective RID list -->
+      <_SQLite3EffectiveRids Condition="'$(SQLite3NativeRids)' != ''">$(SQLite3NativeRids)</_SQLite3EffectiveRids>
+      <_SQLite3EffectiveRids Condition="'$(_SQLite3EffectiveRids)' == '' AND '$(_SQLite3Mode)' == 'single'">$(_SQLite3SingleRid)</_SQLite3EffectiveRids>
+      <_SQLite3EffectiveRids Condition="'$(_SQLite3EffectiveRids)' == '' AND '$(_SQLite3Mode)' == 'all' AND '$(_SQLite3IsNetFx)' == 'true'">win-x64;win-x86;win-arm64</_SQLite3EffectiveRids>
+      <_SQLite3EffectiveRids Condition="'$(_SQLite3EffectiveRids)' == '' AND '$(_SQLite3Mode)' == 'auto' AND '$(_SQLite3IsNetFx)' == 'true' AND '$(_SQLite3IsAnyCpu)' == 'true'">win-x64;win-x86;win-arm64</_SQLite3EffectiveRids>
+      <_SQLite3EffectiveRids Condition="'$(_SQLite3EffectiveRids)' == '' AND '$(_SQLite3Mode)' == 'auto' AND '$(_SQLite3IsNetFx)' == 'true' AND '$(_SQLite3IsAnyCpu)' != 'true'">$(_SQLite3SingleRid)</_SQLite3EffectiveRids>
+      <_SQLite3EffectiveRids Condition="'$(_SQLite3EffectiveRids)' == '' AND '$(_SQLite3Mode)' == 'auto' AND '$(_SQLite3IsNetFx)' != 'true' AND '$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_SQLite3EffectiveRids>
+    </PropertyGroup>
+
+    <!-- Normalize RID separators (supports ';', '%3B', ',', or '|' in csproj or CLI) -->
+    <ItemGroup Condition="'$(_SQLite3ShouldOverride)' == 'true' AND '$(_SQLite3Mode)' != 'none' AND '$(_SQLite3EffectiveRids)' != ''">
+      <_SQLite3RequestedRid Include="$([MSBuild]::Unescape('$(_SQLite3EffectiveRids)').Replace(',', ';').Replace('|', ';').Replace(' ', '').Split(';'))" />
+    </ItemGroup>
+
+    <!-- In 'All' (or Auto+Layout override) on .NET 5+ without explicit SQLite3NativeRids, discover all packaged RIDs -->
+    <ItemGroup Condition="'$(_SQLite3ShouldOverride)' == 'true' AND '$(_SQLite3Mode)' != 'none' AND '$(_SQLite3EffectiveRids)' == ''">
+      <_SQLite3AllPackagedNative Include="$(_SQLite3NativeRuntimesDir)*\native\e_sqlite3.dll" />
+      <_SQLite3AllPackagedNative Include="$(_SQLite3NativeRuntimesDir)*\native\libe_sqlite3.so" />
+      <_SQLite3AllPackagedNative Include="$(_SQLite3NativeRuntimesDir)*\native\libe_sqlite3.dylib" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'@(_SQLite3RequestedRid)' != ''">
+      <_SQLite3CandidateNative Include="$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\e_sqlite3.dll"
+                               Condition="Exists('$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\e_sqlite3.dll')">
+        <SQLiteRid>%(_SQLite3RequestedRid.Identity)</SQLiteRid>
+      </_SQLite3CandidateNative>
+      <_SQLite3CandidateNative Include="$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\libe_sqlite3.so"
+                               Condition="Exists('$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\libe_sqlite3.so')">
+        <SQLiteRid>%(_SQLite3RequestedRid.Identity)</SQLiteRid>
+      </_SQLite3CandidateNative>
+      <_SQLite3CandidateNative Include="$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\libe_sqlite3.dylib"
+                               Condition="Exists('$(_SQLite3NativeRuntimesDir)%(_SQLite3RequestedRid.Identity)\native\libe_sqlite3.dylib')">
+        <SQLiteRid>%(_SQLite3RequestedRid.Identity)</SQLiteRid>
+      </_SQLite3CandidateNative>
+    </ItemGroup>
+
+    <ItemGroup Condition="'@(_SQLite3AllPackagedNative)' != ''">
+      <_SQLite3CandidateNative Include="@(_SQLite3AllPackagedNative)">
+        <SQLiteRid>$([System.IO.Path]::GetFileName($([System.IO.Path]::GetDirectoryName($([System.IO.Path]::GetDirectoryName('%(FullPath)'))))))</SQLiteRid>
+      </_SQLite3CandidateNative>
+    </ItemGroup>
+
+    <!-- Warn if explicit RIDs matched no packaged binaries -->
+    <Warning
+      Condition="'$(_SQLite3ShouldOverride)' == 'true' AND '$(_SQLite3Mode)' != 'none' AND '@(_SQLite3CandidateNative)' == '' AND '$(RuntimeIdentifier)' != 'browser-wasm'"
+      Text="SQLite3.NativeAssets found no native binaries matching RIDs '$(_SQLite3EffectiveRids)'." />
+
+    <!-- Count selected binaries to resolve effective layout -->
+    <PropertyGroup Condition="'@(_SQLite3CandidateNative)' != ''">
+      <_SQLite3SelectedCount>@(_SQLite3CandidateNative->Count())</_SQLite3SelectedCount>
+      <_SQLite3ResolvedLayout>$(_SQLite3Layout)</_SQLite3ResolvedLayout>
+      <_SQLite3ResolvedLayout Condition="'$(_SQLite3ResolvedLayout)' == 'auto' AND '$(_SQLite3SelectedCount)' == '1' AND ('$(_SQLite3IsNetFx)' == 'true' OR '$(_SQLite3Mode)' == 'single')">flat</_SQLite3ResolvedLayout>
+      <_SQLite3ResolvedLayout Condition="'$(_SQLite3ResolvedLayout)' == 'auto' AND '$(_SQLite3IsNetFx)' == 'true'">archfolders</_SQLite3ResolvedLayout>
+      <_SQLite3ResolvedLayout Condition="'$(_SQLite3ResolvedLayout)' == 'auto'">runtimes</_SQLite3ResolvedLayout>
+    </PropertyGroup>
+
+    <Error
+      Condition="'$(_SQLite3ResolvedLayout)' == 'flat' AND '$(_SQLite3SelectedCount)' != '' AND $([System.Int32]::Parse('$(_SQLite3SelectedCount)')) &gt; 1"
+      Text="SQLite3NativeLayout='Flat' cannot be used with multiple RIDs ($(_SQLite3EffectiveRids)) because filenames would collide in the output root. Use SQLite3NativeLayout='Runtimes' or 'ArchFolders', or narrow SQLite3NativeRids to a single RID." />
+
+    <!-- Emit ContentWithTargetPath entries according to resolved layout -->
+    <ItemGroup Condition="'@(_SQLite3CandidateNative)' != '' AND '$(_SQLite3ResolvedLayout)' == 'flat'">
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)">
+        <TargetPath>%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+    </ItemGroup>
+
+    <ItemGroup Condition="'@(_SQLite3CandidateNative)' != '' AND '$(_SQLite3ResolvedLayout)' == 'runtimes'">
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)">
+        <TargetPath>runtimes\%(SQLiteRid)\native\%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+    </ItemGroup>
+
+    <ItemGroup Condition="'@(_SQLite3CandidateNative)' != '' AND '$(_SQLite3ResolvedLayout)' == 'archfolders'">
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)" Condition="'%(SQLiteRid)' == 'win-x64'">
+        <TargetPath>x64\%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)" Condition="'%(SQLiteRid)' == 'win-x86'">
+        <TargetPath>x86\%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)" Condition="'%(SQLiteRid)' == 'win-arm64'">
+        <TargetPath>arm64\%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+      <ContentWithTargetPath Include="@(_SQLite3CandidateNative)" Condition="'%(SQLiteRid)' != 'win-x64' AND '%(SQLiteRid)' != 'win-x86' AND '%(SQLiteRid)' != 'win-arm64'">
+        <TargetPath>runtimes\%(SQLiteRid)\native\%(Filename)%(Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Pack>false</Pack>
+      </ContentWithTargetPath>
+    </ItemGroup>
+  </Target>
+</Project>

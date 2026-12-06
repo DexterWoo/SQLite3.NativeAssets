@@ -25,7 +25,7 @@ LINUX_TARGETS: dict[str, tuple[str, list[str]]] = {
     "linux-armel": ("arm-linux-gnueabi.2.17", ["-lpthread", "-ldl", "-lm"]),
     "linux-riscv64": ("riscv64-linux-gnu.2.27", ["-lpthread", "-ldl", "-lm"]),
     "linux-s390x": ("s390x-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
-    "linux-ppc64le": ("powerpc64le-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-ppc64le": ("powerpc64le-linux-gnu.2.19", ["-lpthread", "-ldl", "-lm"]),
     "linux-mips64": ("mips64-linux-gnuabi64.2.17", ["-lpthread", "-ldl", "-lm"]),
     "linux-musl-x64": ("x86_64-linux-musl", ["-lm"]),
     "linux-musl-arm64": ("aarch64-linux-musl", ["-lm"]),

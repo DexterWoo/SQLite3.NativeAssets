@@ -5,6 +5,7 @@
     <TargetFramework Condition="'$(TestTargetFramework)' != ''">$(TestTargetFramework)</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
     <NativePackageId Condition="'$(NativePackageId)' == ''">SQLite3.NativeAssets</NativePackageId>
     <NativePackageVersion Condition="'$(NativePackageVersion)' == ''">*</NativePackageVersion>
   </PropertyGroup>

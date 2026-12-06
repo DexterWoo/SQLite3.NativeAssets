@@ -6,7 +6,10 @@ string? expectedVersion = args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])
 
 Console.WriteLine($"OS: {RuntimeInformation.OSDescription}");
 Console.WriteLine($"Arch: {RuntimeInformation.ProcessArchitecture}");
+Console.WriteLine($"Is64BitProcess: {Environment.Is64BitProcess}");
+#if NET5_0_OR_GREATER
 Console.WriteLine($"RID: {RuntimeInformation.RuntimeIdentifier}");
+#endif
 
 using var conn = new SQLiteConnection("Data Source=:memory:");
 conn.Open();
@@ -87,7 +90,7 @@ using (var reader = cmd.ExecuteReader(CommandBehavior.KeyInfo))
     string name = reader.GetString(1);
     double root = reader.GetDouble(2);
     string payload = reader.GetString(3);
-    if (name != "alpha" || Math.Abs(root - 4.0) > 1e-9 || !payload.Contains("alpha", StringComparison.Ordinal))
+    if (name != "alpha" || Math.Abs(root - 4.0) > 1e-9 || payload.IndexOf("alpha", StringComparison.Ordinal) < 0)
     {
         throw new Exception($"Unexpected query result: name={name}, root={root}, payload={payload}");
     }

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,47 @@ MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce",
     b"\xca\xfe\xba\xbe",
 }
+
+REQUIRED_NATIVE_FILES: tuple[str, ...] = (
+    # Windows (3)
+    "win-x64/native/e_sqlite3.dll",
+    "win-x86/native/e_sqlite3.dll",
+    "win-arm64/native/e_sqlite3.dll",
+    # Linux glibc (9)
+    "linux-x64/native/libe_sqlite3.so",
+    "linux-x86/native/libe_sqlite3.so",
+    "linux-arm64/native/libe_sqlite3.so",
+    "linux-arm/native/libe_sqlite3.so",
+    "linux-armel/native/libe_sqlite3.so",
+    "linux-riscv64/native/libe_sqlite3.so",
+    "linux-s390x/native/libe_sqlite3.so",
+    "linux-ppc64le/native/libe_sqlite3.so",
+    "linux-mips64/native/libe_sqlite3.so",
+    # Linux musl (5)
+    "linux-musl-x64/native/libe_sqlite3.so",
+    "linux-musl-arm64/native/libe_sqlite3.so",
+    "linux-musl-arm/native/libe_sqlite3.so",
+    "linux-musl-riscv64/native/libe_sqlite3.so",
+    "linux-musl-s390x/native/libe_sqlite3.so",
+    # Android (4)
+    "android-arm64/native/libe_sqlite3.so",
+    "android-arm/native/libe_sqlite3.so",
+    "android-x64/native/libe_sqlite3.so",
+    "android-x86/native/libe_sqlite3.so",
+    # macOS & MacCatalyst (4)
+    "osx-x64/native/libe_sqlite3.dylib",
+    "osx-arm64/native/libe_sqlite3.dylib",
+    "maccatalyst-x64/native/libe_sqlite3.dylib",
+    "maccatalyst-arm64/native/libe_sqlite3.dylib",
+    # iOS (3)
+    "ios-arm64/native/e_sqlite3.a",
+    "iossimulator-arm64/native/e_sqlite3.a",
+    "iossimulator-x64/native/e_sqlite3.a",
+    # Browser WASM (3)
+    "browser-wasm/nativeassets/net8.0/e_sqlite3.a",
+    "browser-wasm/nativeassets/net9.0/e_sqlite3.a",
+    "browser-wasm/nativeassets/net10.0/e_sqlite3.a",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -45,15 +88,60 @@ def validate_native_binary(path: Path) -> None:
         raise RuntimeError(f"Invalid static archive (.a) header: {path}")
 
 
+def resolve_commit_sha(cli_commit: str, repo_root: Path) -> str:
+    candidate = cli_commit.strip() or os.environ.get("GITHUB_SHA", "").strip()
+    if not candidate:
+        try:
+            candidate = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo_root,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            candidate = ""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", candidate):
+        return candidate.lower()
+    return ""
+
+
+def build_nuget_readme(src_readme: Path, pkg_version: str) -> str:
+    content = src_readme.read_text(encoding="utf-8")
+    # Strip GitHub badge strip between <!-- badges:start --> and <!-- badges:end -->
+    content = re.sub(
+        r"\r?\n*<!--\s*badges:start\s*-->.*?<!--\s*badges:end\s*-->\r?\n*",
+        "\n\n",
+        content,
+        flags=re.DOTALL,
+    )
+    content = re.sub(r"\n{3,}", "\n\n", content)
+    content = content.replace(
+        'Include="SQLite3.NativeAssets" Version="3.*"',
+        f'Include="SQLite3.NativeAssets" Version="{pkg_version}"',
+    )
+    content = content.replace(
+        "SQLite3.NativeAssets.<version>.nupkg",
+        f"SQLite3.NativeAssets.{pkg_version}.nupkg",
+    )
+
+    relative_links = re.findall(r"\[[^\]]+\]\((LICENSE|build/common-flags\.txt)\)", content)
+    if relative_links:
+        raise RuntimeError(
+            f"NuGet README.md contains relative links unsupported by NuGet.org: {relative_links}"
+        )
+    return content
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Assemble and pack the NuGet package.")
     parser.add_argument("--package-id", default="SQLite3.NativeAssets")
     parser.add_argument("--sqlite-version", required=True, help="Upstream SQLite version, e.g. 3.54.1")
     parser.add_argument("--package-version", default="", help="NuGet version (defaults to --sqlite-version)")
+    parser.add_argument("--commit", default="", help="Git commit SHA for repository provenance")
     parser.add_argument("--artifacts", type=Path, required=True, help="Directory containing runtimes/")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for .nupkg")
     parser.add_argument("--staging", type=Path, default=Path("staging"), help="Staging directory")
-    parser.add_argument("--require-all", action="store_true", help="Fail if any core platform is missing")
+    parser.add_argument("--require-all", action="store_true", help="Fail if any expected platform binary is missing")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -71,12 +159,15 @@ def main() -> int:
     for nf in native_files:
         validate_native_binary(nf)
 
-    rids = sorted({p.relative_to(runtimes_src).parts[0] for p in native_files})
+    actual_rel_paths = {p.relative_to(runtimes_src).as_posix() for p in native_files}
     if args.require_all:
-        required = {"win-x64", "win-x86", "win-arm64", "linux-x64", "linux-arm64", "osx-x64", "osx-arm64"}
-        missing = sorted(required - set(rids))
+        missing = sorted(set(REQUIRED_NATIVE_FILES) - actual_rel_paths)
         if missing:
-            raise RuntimeError(f"Missing required RIDs: {', '.join(missing)}")
+            raise RuntimeError(
+                f"Missing {len(missing)} required native binaries: {', '.join(missing)}"
+            )
+
+    rids = sorted({p.relative_to(runtimes_src).parts[0] for p in native_files})
 
     # Prepare clean staging directory
     if args.staging.exists():
@@ -86,9 +177,10 @@ def main() -> int:
     # Copy runtimes
     shutil.copytree(runtimes_src, args.staging / "runtimes")
 
-    # Copy license & README (NuGet requires a file extension or explicit filename match for license)
+    # Copy license & generate NuGet-tailored README (NuGet requires a file extension for license)
     shutil.copy2(repo_root / "LICENSE", args.staging / "LICENSE.txt")
-    shutil.copy2(repo_root / "README.md", args.staging / "README.md")
+    nuget_readme = build_nuget_readme(repo_root / "README.md", pkg_version)
+    (args.staging / "README.md").write_text(nuget_readme, encoding="utf-8")
 
     # Empty placeholder markers for net471 and netstandard2.0
     for tfm in ("net471", "netstandard2.0"):
@@ -96,15 +188,22 @@ def main() -> int:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_bytes(b"")
 
-    # Copy MSBuild props/targets and rename to match PackageId
+    # Copy shared MSBuild targets
     pkg_templates = repo_root / "build" / "package"
+    shutil.copytree(pkg_templates / "buildCommon", args.staging / "buildCommon")
+
+    # Copy MSBuild targets for net471 and netstandard2.0
     for kind in ("build", "buildTransitive"):
-        src_net471 = pkg_templates / kind / "net471"
-        dst_net471 = args.staging / kind / "net471"
-        dst_net471.mkdir(parents=True, exist_ok=True)
-        for ext in (".props", ".targets"):
-            src_file = src_net471 / f"SQLite3.NativeAssets{ext}"
-            shutil.copy2(src_file, dst_net471 / f"{pkg_id}{ext}")
+        for tfm in ("net471", "netstandard2.0"):
+            src_dir = pkg_templates / kind / tfm
+            if not src_dir.is_dir():
+                continue
+            dst_dir = args.staging / kind / tfm
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for ext in (".props", ".targets"):
+                src_file = src_dir / f"SQLite3.NativeAssets{ext}"
+                if src_file.exists():
+                    shutil.copy2(src_file, dst_dir / f"{pkg_id}{ext}")
 
     # Copy browser-wasm targets only for TFMs that have built native assets
     wasm_root = args.staging / "runtimes" / "browser-wasm" / "nativeassets"
@@ -122,7 +221,7 @@ def main() -> int:
         '    <file src="LICENSE.txt" target="LICENSE.txt" />',
         '    <file src="README.md" target="README.md" />',
     ]
-    for folder in ("lib", "build", "buildTransitive", "runtimes"):
+    for folder in ("lib", "build", "buildTransitive", "buildCommon", "runtimes"):
         root = args.staging / folder
         if not root.is_dir():
             continue
@@ -131,12 +230,26 @@ def main() -> int:
                 rel = p.relative_to(args.staging).as_posix()
                 file_entries.append(f'    <file src="{rel}" target="{rel}" />')
 
+    # Render repository element with optional commit SHA provenance
+    commit_sha = resolve_commit_sha(args.commit, repo_root)
+    if commit_sha:
+        repo_xml = (
+            '<repository type="git" url="https://github.com/DexterWoo/SQLite3.NativeAssets.git" '
+            f'branch="main" commit="{commit_sha}" />'
+        )
+    else:
+        repo_xml = (
+            '<repository type="git" url="https://github.com/DexterWoo/SQLite3.NativeAssets.git" '
+            'branch="main" />'
+        )
+
     # Render final .nuspec from template
     nuspec_template = (pkg_templates / "SQLite3.NativeAssets.nuspec").read_text(encoding="utf-8")
     nuspec_rendered = (
         nuspec_template.replace("$id$", pkg_id)
         .replace("$version$", pkg_version)
         .replace("$sqliteVersion$", args.sqlite_version)
+        .replace("$repository$", repo_xml)
         .replace("$files$", "\n".join(file_entries))
     )
     nuspec_path = args.staging / f"{pkg_id}.nuspec"
@@ -199,6 +312,7 @@ def main() -> int:
         "packageId": pkg_id,
         "packageVersion": pkg_version,
         "sqliteVersion": args.sqlite_version,
+        "commit": commit_sha,
         "rids": rids,
         "files": [
             {
@@ -221,7 +335,10 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"[ok] Packed {nupkg} ({nupkg.stat().st_size:,} bytes) with {len(rids)} RIDs: {', '.join(rids)}")
+    print(
+        f"[ok] Packed {nupkg} ({nupkg.stat().st_size:,} bytes) with "
+        f"{len(actual_rel_paths)} native binaries across {len(rids)} RIDs."
+    )
     return 0
 
 

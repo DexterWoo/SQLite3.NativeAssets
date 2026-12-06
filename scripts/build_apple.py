@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from sqlite_upstream import (
@@ -44,7 +46,7 @@ def build_dylib(
     common_flags: list[str],
     sqlite3_c: Path,
     output_root: Path,
-) -> None:
+) -> tuple[str, Path, int]:
     out_dir = output_root / "runtimes" / rid / "native"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_dylib = out_dir / "libe_sqlite3.dylib"
@@ -64,11 +66,11 @@ def build_dylib(
         "-o",
         str(out_dylib),
     ]
-    print(f"[build] {rid} (dylib)")
+    print(f"[build] {rid} (dylib)", flush=True)
     subprocess.run(cmd, check=True)
     subprocess.run(["xcrun", "strip", "-x", str(out_dylib)], check=True)
     validate_macho(out_dylib)
-    print(f"[ok] {rid} -> {out_dylib} ({out_dylib.stat().st_size:,} bytes)")
+    return rid, out_dylib, out_dylib.stat().st_size
 
 
 def build_static_a(
@@ -79,7 +81,7 @@ def build_static_a(
     sqlite3_c: Path,
     work_dir: Path,
     output_root: Path,
-) -> None:
+) -> tuple[str, Path, int]:
     obj_dir = work_dir / "obj" / rid
     obj_dir.mkdir(parents=True, exist_ok=True)
     obj_file = obj_dir / "sqlite3.o"
@@ -103,11 +105,11 @@ def build_static_a(
         "-o",
         str(obj_file),
     ]
-    print(f"[build] {rid} (static archive)")
+    print(f"[build] {rid} (static archive)", flush=True)
     subprocess.run(cmd, check=True)
     subprocess.run(["xcrun", "ar", "rcs", str(out_a), str(obj_file)], check=True)
     validate_archive(out_a)
-    print(f"[ok] {rid} -> {out_a} ({out_a.stat().st_size:,} bytes)")
+    return rid, out_a, out_a.stat().st_size
 
 
 def main() -> int:
@@ -115,6 +117,7 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
+    parser.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 2, 4)), help="Parallel build jobs")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -123,63 +126,31 @@ def main() -> int:
     common_flags = load_common_flags(repo_root)
 
     macosx_sdk = xcrun_sdk_path("macosx")
-
-    # macOS
-    build_dylib("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)
-    build_dylib("osx-x64", "macosx", ["-arch", "x86_64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)
-
-    # MacCatalyst
     catalyst_common = [
         "-isysroot",
         macosx_sdk,
         "-iframework",
         f"{macosx_sdk}/System/iOSSupport/System/Library/Frameworks",
     ]
-    build_dylib(
-        "maccatalyst-arm64",
-        "macosx",
-        ["-target", "arm64-apple-ios14.2-macabi", *catalyst_common],
-        common_flags,
-        sqlite3_c,
-        args.output,
-    )
-    build_dylib(
-        "maccatalyst-x64",
-        "macosx",
-        ["-target", "x86_64-apple-ios14.2-macabi", *catalyst_common],
-        common_flags,
-        sqlite3_c,
-        args.output,
-    )
 
-    # iOS & iOS Simulator (static archives for NativeAOT / Mono AOT linking)
-    build_static_a(
-        "ios-arm64",
-        "iphoneos",
-        ["-arch", "arm64", "-miphoneos-version-min=12.0"],
-        common_flags,
-        sqlite3_c,
-        args.work_dir,
-        args.output,
-    )
-    build_static_a(
-        "iossimulator-arm64",
-        "iphonesimulator",
-        ["-arch", "arm64", "-mios-simulator-version-min=12.0"],
-        common_flags,
-        sqlite3_c,
-        args.work_dir,
-        args.output,
-    )
-    build_static_a(
-        "iossimulator-x64",
-        "iphonesimulator",
-        ["-arch", "x86_64", "-mios-simulator-version-min=12.0"],
-        common_flags,
-        sqlite3_c,
-        args.work_dir,
-        args.output,
-    )
+    tasks = [
+        # macOS
+        (build_dylib, ("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)),
+        (build_dylib, ("osx-x64", "macosx", ["-arch", "x86_64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)),
+        # MacCatalyst
+        (build_dylib, ("maccatalyst-arm64", "macosx", ["-target", "arm64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, args.output)),
+        (build_dylib, ("maccatalyst-x64", "macosx", ["-target", "x86_64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, args.output)),
+        # iOS & iOS Simulator (static archives for NativeAOT / Mono AOT linking)
+        (build_static_a, ("ios-arm64", "iphoneos", ["-arch", "arm64", "-miphoneos-version-min=12.0"], common_flags, sqlite3_c, args.work_dir, args.output)),
+        (build_static_a, ("iossimulator-arm64", "iphonesimulator", ["-arch", "arm64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, args.work_dir, args.output)),
+        (build_static_a, ("iossimulator-x64", "iphonesimulator", ["-arch", "x86_64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, args.work_dir, args.output)),
+    ]
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(fn, *fn_args) for fn, fn_args in tasks]
+        for fut in as_completed(futures):
+            rid, out_path, size = fut.result()
+            print(f"[ok] {rid} -> {out_path} ({size:,} bytes)", flush=True)
 
     return 0
 

@@ -11,6 +11,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: check-upstream
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -20,6 +24,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.upstream.outputs.version }}
       should_release: ${{ steps.decide.outputs.should_release }}

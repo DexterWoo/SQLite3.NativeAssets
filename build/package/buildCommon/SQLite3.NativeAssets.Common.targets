@@ -48,6 +48,13 @@
       <_SQLite3ShouldOverride Condition="'$(SQLite3NativeRids)' != ''">true</_SQLite3ShouldOverride>
       <_SQLite3ShouldOverride Condition="'$(_SQLite3Layout)' != 'auto'">true</_SQLite3ShouldOverride>
       <_SQLite3ShouldOverride Condition="'$(_SQLite3IsNetFx)' == 'true'">true</_SQLite3ShouldOverride>
+
+      <_SQLite3IsStaticTarget>false</_SQLite3IsStaticTarget>
+      <_SQLite3IsStaticTarget Condition="'$(RuntimeIdentifier)' == 'browser-wasm'">true</_SQLite3IsStaticTarget>
+      <_SQLite3IsStaticTarget Condition="'$(RuntimeIdentifier)' != '' AND $(RuntimeIdentifier.StartsWith('ios-'))">true</_SQLite3IsStaticTarget>
+      <_SQLite3IsStaticTarget Condition="'$(RuntimeIdentifier)' != '' AND $(RuntimeIdentifier.StartsWith('iossimulator-'))">true</_SQLite3IsStaticTarget>
+      <!-- Never override static archive targets unless copying is explicitly disabled -->
+      <_SQLite3ShouldOverride Condition="'$(_SQLite3IsStaticTarget)' == 'true' AND '$(_SQLite3Mode)' != 'none'">false</_SQLite3ShouldOverride>
     </PropertyGroup>
 
     <Error

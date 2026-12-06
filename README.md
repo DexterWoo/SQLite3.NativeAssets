@@ -108,6 +108,31 @@ By default (`Auto`), `.NET 5+` follows standard SDK rules and `.NET Framework 4.
 </PropertyGroup>
 ```
 
+## Blazor WebAssembly & iOS (Static Linking)
+
+- **Blazor WebAssembly (`net8.0`, `net9.0`, `net10.0`)**: `buildTransitive/net{8.0,9.0,10.0}/SQLite3.NativeAssets.targets` automatically registers `<NativeFileReference>` for the TFM-matched `runtimes/browser-wasm/nativeassets/netX.0/e_sqlite3.a` compiled with the exact .NET `wasm-tools` Emscripten toolchain (preventing Emscripten symbol/ABI mismatches). Install the workload (`dotnet workload install wasm-tools`) and enable native relinking in your Blazor project:
+
+  ```xml
+  <PropertyGroup>
+    <WasmBuildNative>true</WasmBuildNative>
+  </PropertyGroup>
+  ```
+
+- **iOS & iOS Simulator (`ios-arm64`, `iossimulator-arm64`, `iossimulator-x64`)**: Static archives (`e_sqlite3.a`, built with `SQLITE_OMIT_LOAD_EXTENSION=1`) are automatically linked by the .NET for iOS toolchain from `runtimes/<rid>/native/e_sqlite3.a` with no extra MSBuild configuration required.
+
+## NativeAOT (`PublishAot=true`)
+
+On **Windows, Linux, and macOS**, `SQLite3.NativeAssets` distributes dynamic shared libraries (`e_sqlite3.dll`, `libe_sqlite3.so`, `libe_sqlite3.dylib`) loaded via standard P/Invoke — do **not** add `<DirectPInvoke Include="e_sqlite3" />` on desktop/server targets (that setting applies only to static library linking).
+
+Combine `<PublishAot>true</PublishAot>` with a single-RID publish (e.g. `dotnet publish -c Release -r linux-x64`) and `<SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>` so your build and publish directory contains only the AOT executable plus the single matching `e_sqlite3` library — ideal for compact CLIs, edge services, and local SQLite + FTS5 knowledge or memory stores:
+
+```xml
+<PropertyGroup>
+  <PublishAot>true</PublishAot>
+  <SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>
+</PropertyGroup>
+```
+
 ## Supported Platforms
 
 | Family | Runtime Identifiers (RIDs) | Binary | Upstream Source |

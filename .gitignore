@@ -1,0 +1,21 @@
+# Build outputs
+/artifacts/
+/dist/
+/staging/
+/work/
+**/bin/
+**/obj/
+*.nupkg
+*.snupkg
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

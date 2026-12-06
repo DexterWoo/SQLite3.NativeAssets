@@ -1,0 +1,76 @@
+name: Check sqlite.org Upstream
+
+on:
+  schedule:
+    # Check sqlite.org daily at 04:00 UTC (only builds when a new version is detected)
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Trigger build and release even if version already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_ID: SQLite3.NativeAssets
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      should_release: ${{ steps.decide.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Query latest SQLite version on sqlite.org
+        id: upstream
+        run: python3 scripts/sqlite_upstream.py latest --github-output "$GITHUB_OUTPUT"
+
+      - name: Check whether version is already published
+        id: nuget
+        run: |
+          python3 scripts/sqlite_upstream.py check-nuget \
+            --package-id "${{ env.PACKAGE_ID }}" \
+            --version "${{ steps.upstream.outputs.version }}"
+
+      - name: Decide whether to trigger a release
+        id: decide
+        env:
+          LATEST: ${{ steps.upstream.outputs.version }}
+          NUGET_EXISTS: ${{ steps.nuget.outputs.exists }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          tag="v${LATEST}"
+          tag_exists="false"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            tag_exists="true"
+          fi
+          echo "Latest=${LATEST}, nuget_exists=${NUGET_EXISTS}, tag_exists=${tag_exists}, force=${FORCE_RELEASE}"
+
+          if [[ "$FORCE_RELEASE" == "true" || ( "$NUGET_EXISTS" == "false" && "$tag_exists" == "false" ) ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build-and-release.yml
+    with:
+      sqlite_version: ${{ needs.check.outputs.version }}
+      publish_nuget: true
+      create_release: true
+    secrets: inherit

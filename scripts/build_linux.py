@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Cross-compile SQLite amalgamation into Linux glibc and musl shared libraries using zig cc."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from sqlite_upstream import (
+    download_amalgamation,
+    get_latest_version,
+    load_common_flags,
+)
+
+LINUX_TARGETS: dict[str, tuple[str, list[str]]] = {
+    "linux-x64": ("x86_64-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-x86": ("x86-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-arm64": ("aarch64-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-arm": ("arm-linux-gnueabihf.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-armel": ("arm-linux-gnueabi.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-riscv64": ("riscv64-linux-gnu.2.27", ["-lpthread", "-ldl", "-lm"]),
+    "linux-s390x": ("s390x-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-ppc64le": ("powerpc64le-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-mips64": ("mips64-linux-gnuabi64.2.17", ["-lpthread", "-ldl", "-lm"]),
+    "linux-musl-x64": ("x86_64-linux-musl", ["-lm"]),
+    "linux-musl-arm64": ("aarch64-linux-musl", ["-lm"]),
+    "linux-musl-arm": ("arm-linux-musleabihf", ["-lm"]),
+    "linux-musl-riscv64": ("riscv64-linux-musl", ["-lm"]),
+    "linux-musl-s390x": ("s390x-linux-musl", ["-lm"]),
+}
+
+
+def validate_elf(path: Path) -> None:
+    if path.read_bytes()[:4] != b"\x7fELF":
+        raise RuntimeError(f"{path} is not a valid ELF binary")
+
+
+def build_one(
+    rid: str,
+    triple: str,
+    link_libs: list[str],
+    zig_exe: str,
+    common_flags: list[str],
+    sqlite3_c: Path,
+    output_root: Path,
+    work_dir: Path,
+) -> tuple[str, Path, int]:
+    out_dir = output_root / "runtimes" / rid / "native"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_so = out_dir / "libe_sqlite3.so"
+
+    env = os.environ.copy()
+    env["ZIG_LOCAL_CACHE_DIR"] = str((work_dir / "zig-cache" / rid).resolve())
+    env["ZIG_GLOBAL_CACHE_DIR"] = str((work_dir / "zig-global-cache").resolve())
+
+    cmd = [
+        zig_exe,
+        "cc",
+        "-target",
+        triple,
+        "-shared",
+        "-fPIC",
+        "-s",
+        *common_flags,
+        "-Wl,-soname,libe_sqlite3.so",
+        str(sqlite3_c),
+        "-o",
+        str(out_so),
+        *link_libs,
+    ]
+    print(f"[build] {rid} ({triple})", flush=True)
+    subprocess.run(cmd, check=True, env=env)
+    validate_elf(out_so)
+    return rid, out_so, out_so.stat().st_size
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build Linux glibc/musl libe_sqlite3.so via zig cc.")
+    parser.add_argument("--version", default="", help="SQLite version (default: latest)")
+    parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
+    parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
+    parser.add_argument(
+        "--rids",
+        default="",
+        help="Comma-separated list of RIDs to build (default: all supported Linux RIDs)",
+    )
+    parser.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 2, 4)), help="Parallel build jobs")
+    parser.add_argument("--zig", default="zig", help="Path to zig executable")
+    args = parser.parse_args()
+
+    if not shutil.which(args.zig):
+        raise RuntimeError(f"'{args.zig}' not found in PATH. Install Zig first.")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    version = args.version or get_latest_version()
+    sqlite3_c = download_amalgamation(version, args.work_dir)
+    common_flags = load_common_flags(repo_root)
+
+    selected = (
+        [r.strip() for r in args.rids.split(",") if r.strip()]
+        if args.rids
+        else list(LINUX_TARGETS.keys())
+    )
+    for rid in selected:
+        if rid not in LINUX_TARGETS:
+            raise ValueError(f"Unknown Linux RID: {rid}")
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [
+            pool.submit(
+                build_one,
+                rid,
+                LINUX_TARGETS[rid][0],
+                LINUX_TARGETS[rid][1],
+                args.zig,
+                common_flags,
+                sqlite3_c,
+                args.output,
+                args.work_dir,
+            )
+            for rid in selected
+        ]
+        for fut in as_completed(futures):
+            rid, out_so, size = fut.result()
+            print(f"[ok] {rid} -> {out_so} ({size:,} bytes)", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

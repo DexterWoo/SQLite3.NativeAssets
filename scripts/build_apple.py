@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Build SQLite amalgamation for macOS, MacCatalyst, iOS, and iOS Simulator via Xcode."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from sqlite_upstream import (
+    download_amalgamation,
+    get_latest_version,
+    load_common_flags,
+)
+
+MACHO_MAGICS = {
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+}
+
+
+def xcrun_sdk_path(sdk: str) -> str:
+    return subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
+
+
+def validate_macho(path: Path) -> None:
+    if path.read_bytes()[:4] not in MACHO_MAGICS:
+        raise RuntimeError(f"{path} is not a valid Mach-O binary")
+
+
+def validate_archive(path: Path) -> None:
+    if path.read_bytes()[:8] != b"!<arch>\n":
+        raise RuntimeError(f"{path} is not a valid static archive (.a)")
+
+
+def build_dylib(
+    rid: str,
+    sdk: str,
+    extra_flags: list[str],
+    common_flags: list[str],
+    sqlite3_c: Path,
+    output_root: Path,
+) -> None:
+    out_dir = output_root / "runtimes" / rid / "native"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dylib = out_dir / "libe_sqlite3.dylib"
+
+    cmd = [
+        "xcrun",
+        "--sdk",
+        sdk,
+        "clang",
+        "-dynamiclib",
+        "-fPIC",
+        *extra_flags,
+        *common_flags,
+        "-install_name",
+        "@rpath/libe_sqlite3.dylib",
+        str(sqlite3_c),
+        "-o",
+        str(out_dylib),
+    ]
+    print(f"[build] {rid} (dylib)")
+    subprocess.run(cmd, check=True)
+    subprocess.run(["xcrun", "strip", "-x", str(out_dylib)], check=True)
+    validate_macho(out_dylib)
+    print(f"[ok] {rid} -> {out_dylib} ({out_dylib.stat().st_size:,} bytes)")
+
+
+def build_static_a(
+    rid: str,
+    sdk: str,
+    extra_flags: list[str],
+    common_flags: list[str],
+    sqlite3_c: Path,
+    work_dir: Path,
+    output_root: Path,
+) -> None:
+    obj_dir = work_dir / "obj" / rid
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    obj_file = obj_dir / "sqlite3.o"
+
+    out_dir = output_root / "runtimes" / rid / "native"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_a = out_dir / "e_sqlite3.a"
+    if out_a.exists():
+        out_a.unlink()
+
+    cmd = [
+        "xcrun",
+        "--sdk",
+        sdk,
+        "clang",
+        "-c",
+        *extra_flags,
+        *common_flags,
+        "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+        str(sqlite3_c),
+        "-o",
+        str(obj_file),
+    ]
+    print(f"[build] {rid} (static archive)")
+    subprocess.run(cmd, check=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(out_a), str(obj_file)], check=True)
+    validate_archive(out_a)
+    print(f"[ok] {rid} -> {out_a} ({out_a.stat().st_size:,} bytes)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build Apple native SQLite binaries via Xcode.")
+    parser.add_argument("--version", default="", help="SQLite version (default: latest)")
+    parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
+    parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    version = args.version or get_latest_version()
+    sqlite3_c = download_amalgamation(version, args.work_dir)
+    common_flags = load_common_flags(repo_root)
+
+    macosx_sdk = xcrun_sdk_path("macosx")
+
+    # macOS
+    build_dylib("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)
+    build_dylib("osx-x64", "macosx", ["-arch", "x86_64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, args.output)
+
+    # MacCatalyst
+    catalyst_common = [
+        "-isysroot",
+        macosx_sdk,
+        "-iframework",
+        f"{macosx_sdk}/System/iOSSupport/System/Library/Frameworks",
+    ]
+    build_dylib(
+        "maccatalyst-arm64",
+        "macosx",
+        ["-target", "arm64-apple-ios14.2-macabi", *catalyst_common],
+        common_flags,
+        sqlite3_c,
+        args.output,
+    )
+    build_dylib(
+        "maccatalyst-x64",
+        "macosx",
+        ["-target", "x86_64-apple-ios14.2-macabi", *catalyst_common],
+        common_flags,
+        sqlite3_c,
+        args.output,
+    )
+
+    # iOS & iOS Simulator (static archives for NativeAOT / Mono AOT linking)
+    build_static_a(
+        "ios-arm64",
+        "iphoneos",
+        ["-arch", "arm64", "-miphoneos-version-min=12.0"],
+        common_flags,
+        sqlite3_c,
+        args.work_dir,
+        args.output,
+    )
+    build_static_a(
+        "iossimulator-arm64",
+        "iphonesimulator",
+        ["-arch", "arm64", "-mios-simulator-version-min=12.0"],
+        common_flags,
+        sqlite3_c,
+        args.work_dir,
+        args.output,
+    )
+    build_static_a(
+        "iossimulator-x64",
+        "iphonesimulator",
+        ["-arch", "x86_64", "-mios-simulator-version-min=12.0"],
+        common_flags,
+        sqlite3_c,
+        args.work_dir,
+        args.output,
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

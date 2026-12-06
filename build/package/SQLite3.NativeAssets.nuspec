@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2012/06/nuspec.xsd">
+  <metadata>
+    <id>$id$</id>
+    <version>$version$</version>
+    <authors>DexterWoo</authors>
+    <license type="file">LICENSE.txt</license>
+    <readme>README.md</readme>
+    <projectUrl>https://github.com/DexterWoo/SQLite3.NativeAssets</projectUrl>
+    <repository type="git" url="https://github.com/DexterWoo/SQLite3.NativeAssets.git" />
+    <copyright>SQLite is in the Public Domain</copyright>
+    <description>Cross-platform native SQLite $sqliteVersion$ binaries (e_sqlite3) for .NET, compatible with System.Data.SQLite 2.0+ and SQLitePCLRaw / Microsoft.Data.Sqlite. Windows binaries are repackaged directly from official sqlite.org prebuilt DLLs (SHA3-256 verified); other platforms are built from the matching official sqlite.org amalgamation with aligned compile options.</description>
+    <tags>sqlite sqlite3 e_sqlite3 native runtimes system.data.sqlite sqlitepclraw microsoft.data.sqlite cross-platform</tags>
+    <dependencies>
+      <group targetFramework=".NETFramework4.7.1" />
+      <group targetFramework=".NETStandard2.0" />
+    </dependencies>
+  </metadata>
+  <files>
+$files$
+  </files>
+</package>

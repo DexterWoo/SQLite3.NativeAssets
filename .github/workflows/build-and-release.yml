@@ -1,0 +1,409 @@
+name: Build and Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      sqlite_version:
+        description: "SQLite version (leave empty for latest from sqlite.org)"
+        required: false
+        default: ""
+      package_revision:
+        description: "Optional 4th version segment for repackaging (e.g. 1 -> 3.54.1.1)"
+        required: false
+        default: ""
+      publish_nuget:
+        description: "Publish package to NuGet.org"
+        type: boolean
+        default: false
+      create_release:
+        description: "Create a GitHub Release"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      sqlite_version:
+        type: string
+        required: true
+      package_revision:
+        type: string
+        required: false
+        default: ""
+      publish_nuget:
+        type: boolean
+        required: false
+        default: true
+      create_release:
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      NUGET_USER:
+        required: false
+      NUGET_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_ID: SQLite3.NativeAssets
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      sqlite_version: ${{ steps.resolve.outputs.sqlite_version }}
+      package_version: ${{ steps.resolve.outputs.package_version }}
+      publish_nuget: ${{ steps.resolve.outputs.publish_nuget }}
+      create_release: ${{ steps.resolve.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Resolve SQLite and NuGet versions
+        id: resolve
+        shell: bash
+        env:
+          INPUT_SQLITE_VERSION: ${{ inputs.sqlite_version }}
+          INPUT_PACKAGE_REVISION: ${{ inputs.package_revision }}
+          INPUT_PUBLISH_NUGET: ${{ inputs.publish_nuget }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sqlite_ver="$INPUT_SQLITE_VERSION"
+          pkg_rev="$INPUT_PACKAGE_REVISION"
+          publish="false"
+          release="false"
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            raw_tag="${REF_NAME#v}"
+            IFS='.' read -r v1 v2 v3 v4 <<< "$raw_tag"
+            sqlite_ver="${v1}.${v2}.${v3}"
+            pkg_rev="${v4:-}"
+            publish="true"
+            release="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "workflow_call" ]]; then
+            publish="${INPUT_PUBLISH_NUGET:-false}"
+            release="${INPUT_CREATE_RELEASE:-false}"
+          fi
+
+          if [[ -z "$sqlite_ver" ]]; then
+            sqlite_ver="$(python3 scripts/sqlite_upstream.py latest)"
+          fi
+
+          if [[ -n "$pkg_rev" ]]; then
+            pkg_ver="${sqlite_ver}.${pkg_rev}"
+          else
+            pkg_ver="${sqlite_ver}"
+          fi
+
+          echo "sqlite_version=${sqlite_ver}" >> "$GITHUB_OUTPUT"
+          echo "package_version=${pkg_ver}" >> "$GITHUB_OUTPUT"
+          echo "publish_nuget=${publish}" >> "$GITHUB_OUTPUT"
+          echo "create_release=${release}" >> "$GITHUB_OUTPUT"
+          echo "Resolved SQLite=${sqlite_ver}, Package=${pkg_ver}, publish=${publish}, release=${release}"
+
+  fetch-windows:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Fetch and SHA3-256 verify official Windows DLLs
+        run: |
+          python3 scripts/fetch_windows.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-windows
+          path: artifacts/runtimes
+          retention-days: 7
+
+  build-linux:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.14.1"
+
+      - name: Cross-compile Linux glibc and musl shared libraries
+        run: |
+          python3 scripts/build_linux.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-linux
+          path: artifacts/runtimes
+          retention-days: 7
+
+  build-android:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cross-compile Android shared libraries via NDK
+        run: |
+          python3 scripts/build_android.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-android
+          path: artifacts/runtimes
+          retention-days: 7
+
+  build-apple:
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS, MacCatalyst, iOS, and iOS Simulator binaries
+        run: |
+          python3 scripts/build_apple.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-apple
+          path: artifacts/runtimes
+          retention-days: 7
+
+  build-wasm:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tfm: net8.0
+            dotnet_version: "8.0.x"
+          - tfm: net9.0
+            dotnet_version: "9.0.x"
+          - tfm: net10.0
+            dotnet_version: "10.0.x"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ matrix.dotnet_version }}
+
+      - name: Install wasm-tools workload
+        run: dotnet workload install wasm-tools
+
+      - name: Build browser-wasm static archive for ${{ matrix.tfm }}
+        run: |
+          python3 scripts/build_wasm.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --tfm "${{ matrix.tfm }}" \
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-wasm-${{ matrix.tfm }}
+          path: artifacts/runtimes
+          retention-days: 7
+
+  pack:
+    needs:
+      - resolve-version
+      - fetch-windows
+      - build-linux
+      - build-android
+      - build-apple
+      - build-wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: artifacts/runtimes
+          merge-multiple: true
+
+      - name: Pack NuGet package
+        run: |
+          python3 scripts/pack_nuget.py \
+            --package-id "${{ env.PACKAGE_ID }}" \
+            --sqlite-version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --package-version "${{ needs.resolve-version.outputs.package_version }}" \
+            --artifacts artifacts \
+            --output dist \
+            --require-all
+
+      - name: List package contents
+        run: |
+          unzip -l "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nuget-package
+          path: dist/
+          retention-days: 30
+
+  verify:
+    needs: [resolve-version, pack]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download NuGet package
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-package
+          path: dist
+
+      - name: Run SmokeTest against built .nupkg
+        shell: pwsh
+        run: |
+          $distPath = (Resolve-Path "dist").Path
+          $pkgCache = Join-Path (Get-Location) "work/nuget-cache"
+          dotnet restore tests/SmokeTest/SmokeTest.csproj `
+            --packages $pkgCache `
+            -p:RestoreAdditionalProjectSources=$distPath `
+            -p:NativePackageId=${{ env.PACKAGE_ID }} `
+            -p:NativePackageVersion=${{ needs.resolve-version.outputs.package_version }}
+          dotnet run --no-restore --project tests/SmokeTest/SmokeTest.csproj `
+            -p:NativePackageId=${{ env.PACKAGE_ID }} `
+            -p:NativePackageVersion=${{ needs.resolve-version.outputs.package_version }} `
+            -- "${{ needs.resolve-version.outputs.sqlite_version }}"
+
+  publish:
+    needs: [resolve-version, pack, verify]
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.resolve-version.outputs.publish_nuget == 'true' || needs.resolve-version.outputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download NuGet package
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-package
+          path: dist
+
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.nupkg
+
+      - name: Detect NuGet publishing method
+        id: cfg
+        env:
+          NUGET_USER_VAR: ${{ vars.NUGET_USER }}
+          NUGET_USER_SEC: ${{ secrets.NUGET_USER }}
+        run: |
+          if [[ -n "${NUGET_USER_VAR:-$NUGET_USER_SEC}" ]]; then
+            echo "enable_oidc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enable_oidc=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to NuGet.org via OIDC Trusted Publishing
+        id: nuget-login
+        if: needs.resolve-version.outputs.publish_nuget == 'true' && steps.cfg.outputs.enable_oidc == 'true'
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER || secrets.NUGET_USER }}
+
+      - name: Push package to NuGet.org
+        if: needs.resolve-version.outputs.publish_nuget == 'true'
+        env:
+          OIDC_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          STATIC_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          api_key="${OIDC_API_KEY:-$STATIC_API_KEY}"
+          if [[ -z "$api_key" ]]; then
+            echo "::error::No NuGet publishing credentials configured."
+            exit 1
+          fi
+          dotnet nuget push "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg" \
+            --api-key "$api_key" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: Create GitHub Release
+        if: needs.resolve-version.outputs.create_release == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.resolve-version.outputs.package_version }}
+          name: SQLite3.NativeAssets ${{ needs.resolve-version.outputs.package_version }}
+          body: |
+            Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**.
+
+            - **Windows** (`win-x64`, `win-x86`, `win-arm64`): official `sqlite.org` prebuilt DLLs (SHA3-256 verified)
+            - **Linux (glibc & musl)**, **macOS**, **MacCatalyst**, **Android**, **iOS**, **browser-wasm**: compiled from the official `sqlite.org` amalgamation with aligned compile options
+            - Includes GitHub Build Provenance Attestation (`gh attestation verify`)
+          files: |
+            dist/*.nupkg
+            dist/SHA256SUMS.txt
+            dist/manifest.json

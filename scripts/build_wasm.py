@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Build SQLite amalgamation into browser-wasm e_sqlite3.a using the .NET wasm-tools Emscripten pack."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from sqlite_upstream import (
+    download_amalgamation,
+    get_latest_version,
+    load_common_flags,
+)
+
+
+def find_dotnet_packs_roots() -> list[Path]:
+    roots: list[Path] = []
+    dotnet_root = os.environ.get("DOTNET_ROOT")
+    if dotnet_root:
+        roots.append(Path(dotnet_root) / "packs")
+    dotnet_exe = shutil.which("dotnet")
+    if dotnet_exe:
+        roots.append(Path(dotnet_exe).resolve().parent / "packs")
+    roots.extend(
+        [
+            Path.home() / ".dotnet" / "packs",
+            Path("/usr/share/dotnet/packs"),
+            Path("/usr/local/share/dotnet/packs"),
+        ]
+    )
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for r in roots:
+        if r.is_dir():
+            resolved = r.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                unique.append(resolved)
+    return unique
+
+
+def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict[str, str]]:
+    major = tfm.replace("net", "").split(".")[0]
+    sdk_dir: Path | None = None
+    pack_version: str | None = None
+    packs_root_used: Path | None = None
+
+    for packs_root in find_dotnet_packs_roots():
+        for pack in sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.*"), reverse=True):
+            # Prefer a pack matching the target .NET major version when multiple SDKs exist.
+            ver_dirs = sorted(
+                [p for p in pack.iterdir() if p.is_dir()],
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            for vdir in ver_dirs:
+                if vdir.name.startswith(f"{major}.") or sdk_dir is None:
+                    candidate = vdir / "tools"
+                    if (candidate / "emscripten" / "emcc").exists() or (candidate / "emscripten" / "emcc.py").exists():
+                        sdk_dir = candidate
+                        pack_version = vdir.name
+                        packs_root_used = packs_root
+                        if vdir.name.startswith(f"{major}."):
+                            break
+            if sdk_dir and pack_version and pack_version.startswith(f"{major}."):
+                break
+        if sdk_dir and pack_version and pack_version.startswith(f"{major}."):
+            break
+
+    if not sdk_dir or not packs_root_used:
+        raise RuntimeError(
+            f"Could not find Microsoft.NET.Runtime.Emscripten.*.Sdk pack for {tfm}. "
+            "Run 'dotnet workload install wasm-tools' with the matching .NET SDK first."
+        )
+
+    em_dir = sdk_dir / "emscripten"
+    emcc = em_dir / "emcc"
+    emar = em_dir / "emar"
+    if not emcc.exists():
+        raise RuntimeError(f"emcc not found at {emcc}")
+
+    llvm_bin = sdk_dir / "bin"
+    binaryen_root = sdk_dir
+    if (sdk_dir / "binaryen").is_dir():
+        binaryen_root = sdk_dir / "binaryen"
+
+    # Locate bundled Node and Python packs if present.
+    node_exe = shutil.which("node") or ""
+    for node_pack in sorted(packs_root_used.glob("Microsoft.NET.Runtime.Emscripten.*.Node.*"), reverse=True):
+        for candidate in node_pack.rglob("node"):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                node_exe = str(candidate)
+                break
+        if node_exe:
+            break
+
+    em_cache = (work_dir / f"em-cache-{tfm}").resolve()
+    em_cache.mkdir(parents=True, exist_ok=True)
+    em_config = (work_dir / f"emscripten-{tfm}.cfg").resolve()
+    em_config.write_text(
+        "\n".join(
+            [
+                f"EMSCRIPTEN_ROOT = '{em_dir.as_posix()}'",
+                f"LLVM_ROOT = '{llvm_bin.as_posix()}'",
+                f"BINARYEN_ROOT = '{binaryen_root.as_posix()}'",
+                f"NODE_JS = '{node_exe}'",
+                f"CACHE = '{em_cache.as_posix()}'",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["EM_CONFIG"] = str(em_config)
+    env["EM_CACHE"] = str(em_cache)
+    print(f"[info] Using Emscripten pack {pack_version} at {em_dir}")
+    return emcc, emar, env
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build browser-wasm e_sqlite3.a via .NET Emscripten pack.")
+    parser.add_argument("--version", default="", help="SQLite version (default: latest)")
+    parser.add_argument("--tfm", required=True, help="Target framework, e.g. net8.0, net9.0, net10.0")
+    parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
+    parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    version = args.version or get_latest_version()
+    sqlite3_c = download_amalgamation(version, args.work_dir)
+
+    common_flags = [
+        f for f in load_common_flags(repo_root) if not f.startswith("-DSQLITE_THREADSAFE=")
+    ]
+    wasm_flags = [
+        *common_flags,
+        "-DSQLITE_THREADSAFE=0",
+        "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+    ]
+
+    emcc, emar, env = resolve_emscripten_tools(args.tfm, args.work_dir)
+
+    obj_dir = args.work_dir / "obj" / f"browser-wasm-{args.tfm}"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    obj_file = obj_dir / "sqlite3.o"
+
+    out_dir = args.output / "runtimes" / "browser-wasm" / "nativeassets" / args.tfm
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_a = out_dir / "e_sqlite3.a"
+    if out_a.exists():
+        out_a.unlink()
+
+    print(f"[build] browser-wasm ({args.tfm})")
+    subprocess.run(
+        [str(emcc), "-c", *wasm_flags, str(sqlite3_c), "-o", str(obj_file)],
+        check=True,
+        env=env,
+    )
+    subprocess.run(
+        [str(emar), "rcs", str(out_a), str(obj_file)],
+        check=True,
+        env=env,
+    )
+
+    if out_a.read_bytes()[:8] != b"!<arch>\n":
+        raise RuntimeError(f"{out_a} is not a valid static archive (.a)")
+    print(f"[ok] browser-wasm/{args.tfm} -> {out_a} ({out_a.stat().st_size:,} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

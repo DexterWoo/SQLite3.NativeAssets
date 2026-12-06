@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="SQLite3NativeAssetsCheckAnyCPU" BeforeTargets="BeforeBuild">
+    <Error
+      Text="SQLite3.NativeAssets does not support AnyCPU builds on .NET Framework without a RuntimeIdentifier. Target x64, x86, or ARM64, or set &lt;AllowAnyCpuSqliteNative&gt;true&lt;/AllowAnyCpuSqliteNative&gt; if you load e_sqlite3.dll manually."
+      Condition="'$(AllowAnyCpuSqliteNative)' != 'true' AND '$(RuntimeIdentifier)' == '' AND '$(Platform)' != '' AND $(Platform.Replace(' ', '').ToLowerInvariant()) == 'anycpu'" />
+  </Target>
+</Project>

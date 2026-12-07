@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify official sqlite.org prebuilt Windows DLLs into runtimes/win-*/native/e_sqlite3.dll."""
+"""Download and verify official sqlite.org prebuilt Windows x64/x86 DLLs into runtimes/win-*/native/e_sqlite3.dll."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from sqlite_upstream import (
 WINDOWS_TARGETS = {
     "win-x86": "sqlite-dll-win-x86",
     "win-x64": "sqlite-dll-win-x64",
-    "win-arm64": "sqlite-dll-win-arm64",
 }
 
 
@@ -30,7 +29,9 @@ def validate_pe_header(dll_path: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Fetch official sqlite.org prebuilt Windows DLLs.")
+    parser = argparse.ArgumentParser(
+        description="Fetch official sqlite.org prebuilt Windows x64/x86 DLLs (win-arm64 is built via build_windows_arm64.py)."
+    )
     parser.add_argument("--version", default="", help="SQLite version (default: latest from sqlite.org)")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Cache/working directory")
@@ -38,7 +39,7 @@ def main() -> int:
 
     products = fetch_download_products()
     version = args.version or get_latest_version(products)
-    print(f"[info] Fetching official Windows prebuilt DLLs for SQLite {version}")
+    print(f"[info] Fetching official Windows x64/x86 prebuilt DLLs for SQLite {version}")
 
     for rid, prefix in WINDOWS_TARGETS.items():
         entry = find_product(prefix, version, ".zip", products=products)

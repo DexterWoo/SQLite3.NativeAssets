@@ -141,7 +141,8 @@ Combine `<PublishAot>true</PublishAot>` with a single-RID publish (e.g. `dotnet 
 
 | Family | Runtime Identifiers (RIDs) | Binary | Upstream Source |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `win-x64`, `win-x86`, `win-arm64` | `e_sqlite3.dll` | Official `sqlite.org` prebuilt DLL (SHA3-256 verified) |
+| **Windows (x64, x86)** | `win-x64`, `win-x86` | `e_sqlite3.dll` | Official `sqlite.org` prebuilt DLL (SHA3-256 verified) |
+| **Windows (ARM64)** | `win-arm64` | `e_sqlite3.dll` | Official amalgamation (MSVC ARM64, `/MT` static CRT — `KERNEL32.dll` only) |
 | **Linux (glibc)** | `linux-x64`, `linux-x86`, `linux-arm64`, `linux-arm`, `linux-armel`, `linux-riscv64`, `linux-s390x`, `linux-ppc64le`, `linux-mips64` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, glibc 2.17 / 2.19 / 2.27 ABI) |
 | **Linux (musl)** | `linux-musl-x64`, `linux-musl-arm64`, `linux-musl-arm`, `linux-musl-riscv64`, `linux-musl-s390x` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, musl) |
 | **macOS** | `osx-x64`, `osx-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode) |
@@ -150,9 +151,11 @@ Combine `<PublishAot>true</PublishAot>` with a single-RID publish (e.g. `dotnet 
 | **iOS** | `ios-arm64`, `iossimulator-arm64`, `iossimulator-x64` | `e_sqlite3.a` | Official amalgamation (Xcode) |
 | **Browser WASM** | `browser-wasm` (`net8.0`, `net9.0`, `net10.0`) | `e_sqlite3.a` | Official amalgamation (.NET `wasm-tools` Emscripten) |
 
+> **Why `win-arm64` is compiled from the official amalgamation:** Upstream `sqlite.org` currently builds its prebuilt `sqlite-dll-win-arm64` zip with a different recipe from `win-x64`/`win-x86` — omitting `SQLITE_ENABLE_SESSION`, `SQLITE_ENABLE_PREUPDATE_HOOK`, and `SQLITE_ENABLE_RBU` (79 exported symbols, including `sqlite3session_*` / `sqlite3changeset_*` / `sqlite3changegroup_*` APIs bound by `System.Data.SQLite`). To guarantee full feature parity and zero migration regressions from `SourceGear.sqlite3`, `win-arm64` is built in CI from the SHA3-256-verified official `sqlite-amalgamation` using MSVC ARM64 with `/MT` static CRT (no Visual C++ Redistributable dependency — importing only `KERNEL32.dll`, identical to the official `win-x64` / `win-x86` DLLs). CI monitors upstream `sqlite-dll-win-arm64` on every build and will switch back to the official prebuilt binary once upstream reaches full parity.
+
 ## Compile Options
 
-Non-Windows binaries are compiled from the official `sqlite.org` amalgamation using flags aligned with the official Windows DLLs (preserving standard SQLite SQL defaults):
+`win-arm64` and all non-Windows binaries are compiled from the official `sqlite.org` amalgamation using flags aligned with the official Windows `win-x64`/`win-x86` DLLs (preserving standard SQLite SQL defaults):
 
 - `SQLITE_THREADSAFE=1` (`0` on `browser-wasm`)
 - `SQLITE_ENABLE_COLUMN_METADATA`, `SQLITE_ENABLE_FTS3`, `SQLITE_ENABLE_FTS3_PARENTHESIS`, `SQLITE_ENABLE_FTS4`, `SQLITE_ENABLE_FTS5`

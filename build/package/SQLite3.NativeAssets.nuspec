@@ -11,7 +11,7 @@
     $repository$
     <releaseNotes>https://github.com/DexterWoo/SQLite3.NativeAssets/releases/tag/v$version$</releaseNotes>
     <copyright>SQLite is in the Public Domain</copyright>
-    <description>Cross-platform native SQLite $sqliteVersion$ binaries (e_sqlite3) for .NET, compatible with System.Data.SQLite 2.0+ and SQLitePCLRaw / Microsoft.Data.Sqlite. Windows binaries are repackaged directly from official sqlite.org prebuilt DLLs (SHA3-256 verified); other platforms are built from the matching official sqlite.org amalgamation with aligned compile options.</description>
+    <description>Cross-platform native SQLite $sqliteVersion$ binaries (e_sqlite3) for .NET, compatible with System.Data.SQLite 2.0+ and SQLitePCLRaw / Microsoft.Data.Sqlite. Windows x64/x86 binaries are repackaged directly from official sqlite.org prebuilt DLLs (SHA3-256 verified); win-arm64 (MSVC ARM64 /MT static CRT for full SESSION/PREUPDATE_HOOK/RBU parity) and all other platforms are built from the matching official sqlite.org amalgamation with aligned compile options.</description>
     <tags>sqlite sqlite3 e_sqlite3 native runtimes system.data.sqlite sqlitepclraw microsoft.data.sqlite cross-platform</tags>
     <dependencies>
       <group targetFramework=".NETFramework4.7.1" />

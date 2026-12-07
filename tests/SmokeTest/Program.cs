@@ -37,23 +37,55 @@ using (var reader = cmd.ExecuteReader())
     }
 }
 
-string[] requiredOptions =
+string[] coreOptions =
 [
+    "ENABLE_BYTECODE_VTAB",
+    "ENABLE_CARRAY",
     "ENABLE_COLUMN_METADATA",
+    "ENABLE_DBPAGE_VTAB",
+    "ENABLE_DBSTAT_VTAB",
+    "ENABLE_FTS3",
     "ENABLE_FTS5",
-    "ENABLE_RTREE",
+    "ENABLE_GEOPOLY",
     "ENABLE_MATH_FUNCTIONS",
+    "ENABLE_PERCENTILE",
+    "ENABLE_PREUPDATE_HOOK",
+    "ENABLE_RBU",
+    "ENABLE_RTREE",
     "ENABLE_SESSION",
+    "ENABLE_STMTVTAB",
+    "THREADSAFE=1",
 ];
 
-foreach (var opt in requiredOptions)
+foreach (var opt in coreOptions)
 {
     if (!compileOptions.Contains(opt))
     {
-        throw new Exception($"Missing required compile option: {opt}");
+        throw new Exception($"Missing required core compile option: {opt}");
     }
 }
-Console.WriteLine($"Verified {requiredOptions.Length} core compile options ({compileOptions.Count} total).");
+
+int verifiedCount = coreOptions.Length;
+if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+{
+    string[] nonWindowsOptions =
+    [
+        "ENABLE_FTS3_PARENTHESIS",
+        "ENABLE_FTS4",
+        "ENABLE_SNAPSHOT",
+        "USE_URI",
+    ];
+    foreach (var opt in nonWindowsOptions)
+    {
+        if (!compileOptions.Contains(opt))
+        {
+            throw new Exception($"Missing required non-Windows compile option: {opt}");
+        }
+    }
+    verifiedCount += nonWindowsOptions.Length;
+}
+
+Console.WriteLine($"Verified {verifiedCount} compile options ({compileOptions.Count} total).");
 
 // 3. Check CRUD, transactions, parameterized queries, and column metadata
 using (var tx = conn.BeginTransaction())
@@ -113,6 +145,56 @@ using (var cmd = new SQLiteCommand("CREATE VIRTUAL TABLE boxes USING rtree(id, m
     if (hits != 1)
     {
         throw new Exception($"Expected 1 RTree hit, got {hits}.");
+    }
+}
+
+// 6. Check Geopoly virtual table
+using (var cmd = new SQLiteCommand("CREATE VIRTUAL TABLE geo USING geopoly; INSERT INTO geo(_shape) VALUES ('[[0,0],[10,0],[10,10],[0,10],[0,0]]'); SELECT count(*) FROM geo WHERE geopoly_contains_point(_shape, 5, 5);", conn))
+{
+    long hits = Convert.ToInt64(cmd.ExecuteScalar());
+    if (hits != 1)
+    {
+        throw new Exception($"Expected 1 Geopoly hit, got {hits}.");
+    }
+}
+
+// 7. Check Percentile extension
+using (var cmd = new SQLiteCommand("WITH t(x) AS (VALUES (10), (20), (30)) SELECT percentile(x, 50) FROM t;", conn))
+{
+    double p50 = Convert.ToDouble(cmd.ExecuteScalar());
+    if (Math.Abs(p50 - 20.0) > 1e-9)
+    {
+        throw new Exception($"Expected percentile(50)=20.0, got {p50}.");
+    }
+}
+
+// 8. Check dbstat virtual table
+using (var cmd = new SQLiteCommand("SELECT count(*) FROM dbstat;", conn))
+{
+    long rows = Convert.ToInt64(cmd.ExecuteScalar());
+    if (rows < 1)
+    {
+        throw new Exception($"Expected >= 1 dbstat row, got {rows}.");
+    }
+}
+
+// 9. Check SQLite Session / Changeset (runtime verification of ENABLE_SESSION)
+using (var session = conn.CreateSession("main"))
+{
+    session.AttachTable("items");
+    using (var cmd = new SQLiteCommand("INSERT INTO items (name, score) VALUES ('beta', 25.0);", conn))
+    {
+        cmd.ExecuteNonQuery();
+    }
+    if (session.IsEmpty())
+    {
+        throw new Exception("Expected non-empty SQLiteSession after INSERT.");
+    }
+    byte[]? rawData = null;
+    session.CreateChangeSet(ref rawData);
+    if (rawData is null || rawData.Length == 0)
+    {
+        throw new Exception("SQLiteSession.CreateChangeSet returned empty changeset.");
     }
 }
 

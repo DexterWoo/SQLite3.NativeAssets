@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework Condition="'$(TestTargetFramework)' == ''">net8.0</TargetFramework>
+    <TargetFramework Condition="'$(TestTargetFramework)' != ''">$(TestTargetFramework)</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <WasmBuildNative>true</WasmBuildNative>
+    <WasmMainJSPath>main.mjs</WasmMainJSPath>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NativePackageId Condition="'$(NativePackageId)' == ''">SQLite3.NativeAssets</NativePackageId>
+    <NativePackageVersion Condition="'$(NativePackageVersion)' == ''">*</NativePackageVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="$(NativePackageId)" Version="$(NativePackageVersion)" />
+  </ItemGroup>
+</Project>

@@ -141,7 +141,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Fetch and SHA3-256 verify official Windows DLLs
+      - name: Fetch and SHA3-256 verify official Windows x64/x86 DLLs
         run: |
           python3 scripts/fetch_windows.py \
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
@@ -150,6 +150,29 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: native-windows
+          path: artifacts/runtimes
+          retention-days: 7
+
+  build-win-arm64:
+    needs: resolve-version
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build Windows ARM64 e_sqlite3.dll via MSVC (/MT static CRT)
+        run: |
+          python scripts/build_windows_arm64.py `
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" `
+            --output artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-win-arm64
           path: artifacts/runtimes
           retention-days: 7
 
@@ -271,6 +294,7 @@ jobs:
     needs:
       - resolve-version
       - fetch-windows
+      - build-win-arm64
       - build-linux
       - build-android
       - build-apple
@@ -319,11 +343,11 @@ jobs:
 
   verify:
     needs: [resolve-version, pack]
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, windows-11-arm, ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -334,7 +358,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Download NuGet package
         uses: actions/download-artifact@v8
@@ -342,7 +368,7 @@ jobs:
           name: nuget-package
           path: dist
 
-      - name: Verify net8.0 default, Single, and None copy modes
+      - name: Verify System.Data.SQLite (Auto, Single, None copy modes)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -402,7 +428,87 @@ jobs:
             throw "Expected 0 native sqlite3 files in None mode, got: $($noneFiles -join ', ')"
           }
 
-      - name: Verify Windows .NET Framework AnyCPU/x86/x64 and RID filtering
+      - name: Verify Microsoft.Data.Sqlite.Core + SQLitePCLRaw (net8-v2 and net10-v3)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgId = "${{ env.PACKAGE_ID }}"
+          $pkgVer = "${{ needs.resolve-version.outputs.package_version }}"
+          $sqlVer = "${{ needs.resolve-version.outputs.sqlite_version }}"
+          $distPath = (Resolve-Path "dist").Path
+          $pkgCache = Join-Path (Get-Location) "work/nuget-cache-msdata"
+
+          foreach ($profile in @("net8-v2", "net10-v3")) {
+            Write-Host "=== Testing MsDataSqliteTest ($profile) ==="
+            dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
+              --packages $pkgCache `
+              -p:TestProfile=$profile `
+              -p:RestoreAdditionalProjectSources=$distPath `
+              -p:NativePackageId=$pkgId `
+              -p:NativePackageVersion=$pkgVer
+            if ($LASTEXITCODE -ne 0) { throw "Restore failed for $profile" }
+
+            dotnet run --no-restore --project tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
+              -p:TestProfile=$profile `
+              -p:NativePackageId=$pkgId `
+              -p:NativePackageVersion=$pkgVer `
+              -- $sqlVer
+            if ($LASTEXITCODE -ne 0) { throw "Run failed for $profile" }
+          }
+
+      - name: Install Linux NativeAOT prerequisites
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+
+      - name: Verify NativeAOT (PublishAot=true + CopyMode=Single)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgId = "${{ env.PACKAGE_ID }}"
+          $pkgVer = "${{ needs.resolve-version.outputs.package_version }}"
+          $sqlVer = "${{ needs.resolve-version.outputs.sqlite_version }}"
+          $distPath = (Resolve-Path "dist").Path
+          $pkgCache = Join-Path (Get-Location) "work/nuget-cache-aot"
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          $aotRid = if ($IsWindows) { "win-$arch" } elseif ($IsMacOS) { "osx-$arch" } else { "linux-$arch" }
+          $expectedName = if ($IsWindows) { "e_sqlite3.dll" } elseif ($IsMacOS) { "libe_sqlite3.dylib" } else { "libe_sqlite3.so" }
+          $outAot = "work/out-aot"
+
+          dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
+            --packages $pkgCache `
+            -p:TestProfile=net10-v3 `
+            -r $aotRid `
+            -p:RestoreAdditionalProjectSources=$distPath `
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "NativeAOT restore failed" }
+
+          dotnet publish --no-restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
+            -c Release `
+            -p:TestProfile=net10-v3 `
+            -p:PublishAot=true `
+            -p:SQLite3NativeCopyMode=Single `
+            -r $aotRid `
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer `
+            -o $outAot
+          if ($LASTEXITCODE -ne 0) { throw "NativeAOT publish failed" }
+
+          $root = (Resolve-Path $outAot).Path
+          $aotFiles = @(Get-ChildItem $outAot -Recurse -File -Filter "*sqlite3*" | ForEach-Object {
+            $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+          } | Sort-Object)
+          if ($aotFiles.Count -ne 1 -or $aotFiles[0] -ne $expectedName) {
+            throw "Expected only '$expectedName' in NativeAOT output, got: $($aotFiles -join ', ')"
+          }
+
+          $exePath = if ($IsWindows) { Join-Path $outAot "MsDataSqliteTest.exe" } else { Join-Path $outAot "MsDataSqliteTest" }
+          & $exePath $sqlVer --expect-aot
+          if ($LASTEXITCODE -ne 0) { throw "NativeAOT binary execution failed" }
+
+      - name: Verify Windows .NET Framework layouts, MsDataSqlite net48, and RID filtering
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
@@ -420,7 +526,7 @@ jobs:
             } | Sort-Object
           }
 
-          # 4. net48 AnyCPU (default Auto -> ArchFolders, 64-bit)
+          # 1. net48 AnyCPU (default Auto -> ArchFolders, 64-bit)
           dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
           if ($LASTEXITCODE -ne 0) { throw "Restore net48 AnyCPU failed" }
           $outAnyCpu = "work/out-net48-anycpu"
@@ -434,7 +540,19 @@ jobs:
           & ".\$outAnyCpu\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net48 AnyCPU SmokeTest failed" }
 
-          # 5. net48 Platform=x86 + CopyMode=All (true 32-bit process with ArchFolders)
+          # 2. net48 AnyCPU + Layout=Runtimes
+          $outNetFxRuntimes = "work/out-net48-runtimes"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:SQLite3NativeLayout=Runtimes -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -p:Prefer32Bit=false -o $outNetFxRuntimes
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 Layout=Runtimes failed" }
+          $netFxRuntimeFiles = @(Get-SqliteOutputs $outNetFxRuntimes)
+          $expectedNetFxRuntimes = @("runtimes/win-arm64/native/e_sqlite3.dll", "runtimes/win-x64/native/e_sqlite3.dll", "runtimes/win-x86/native/e_sqlite3.dll")
+          if (($netFxRuntimeFiles -join ',') -ne ($expectedNetFxRuntimes -join ',')) {
+            throw "Expected Runtimes layout for net48, got '$($netFxRuntimeFiles -join ', ')'"
+          }
+          & ".\$outNetFxRuntimes\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 Layout=Runtimes SmokeTest failed" }
+
+          # 3. net48 Platform=x86 + CopyMode=All (true 32-bit process with ArchFolders)
           dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:Platform=x86 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
           if ($LASTEXITCODE -ne 0) { throw "Restore net48 x86 failed" }
           $outX86 = "work/out-net48-x86-all"
@@ -447,7 +565,7 @@ jobs:
           & ".\$outX86\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net48 x86 SmokeTest failed" }
 
-          # 6. net48 Platform=x64 (default Auto -> Flat)
+          # 4. net48 Platform=x64 (default Auto -> Flat)
           dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:TestTargetFramework=net48 -p:Platform=x64 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
           if ($LASTEXITCODE -ne 0) { throw "Restore net48 x64 failed" }
           $outX64 = "work/out-net48-x64"
@@ -460,7 +578,16 @@ jobs:
           & ".\$outX64\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net48 x64 SmokeTest failed" }
 
-          # 7. net8.0 + SQLite3NativeRids=win-x64|linux-x64
+          # 5. net48 + MsDataSqliteTest (CopyMode=Single)
+          dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj --packages $pkgCache -p:TestProfile=net48-v2 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
+          if ($LASTEXITCODE -ne 0) { throw "Restore net48 MsDataSqliteTest failed" }
+          $outMsNet48 = "work/out-msdata-net48"
+          dotnet build --no-restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj -p:TestProfile=net48-v2 -p:SQLite3NativeCopyMode=Single -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outMsNet48
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 MsDataSqliteTest failed" }
+          & ".\$outMsNet48\MsDataSqliteTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 MsDataSqliteTest failed" }
+
+          # 6. net8.0 + SQLite3NativeRids=win-x64|linux-x64 & negative Flat multi-RID check
           dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
           if ($LASTEXITCODE -ne 0) { throw "Restore net8.0 for RID filter failed" }
           $outRids = "work/out-net8-rids"
@@ -474,7 +601,15 @@ jobs:
           & ".\$outRids\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net8.0 RID filter SmokeTest failed" }
 
-          # 8. net8.0 -r win-x64 + SQLite3NativeLayout=Runtimes (regression check)
+          $ErrorActionPreference = "Continue"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer "-p:SQLite3NativeRids=win-x64|linux-x64" -p:SQLite3NativeLayout=Flat -o work/out-neg-flat
+          $flatMultiExit = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          if ($flatMultiExit -eq 0) {
+            throw "Expected Flat layout with multiple RIDs to fail build, but it succeeded."
+          }
+
+          # 7. net8.0 -r win-x64 + SQLite3NativeLayout=Runtimes (regression check)
           dotnet restore tests/SmokeTest/SmokeTest.csproj --packages $pkgCache -r win-x64 -p:RestoreAdditionalProjectSources=$distPath -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer
           if ($LASTEXITCODE -ne 0) { throw "Restore net8.0 -r win-x64 failed" }
           $outRidLayout = "work/out-net8-rid-layout"
@@ -487,45 +622,129 @@ jobs:
           & ".\$outRidLayout\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net8.0 -r win-x64 SmokeTest failed" }
 
-      - name: Inspect Linux ELF SONAME and glibc symbol floor
+      - name: Audit all packaged binaries, ABIs, exports, and 16KB Android alignment (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           set -euo pipefail
           nupkg="dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
-          mkdir -p work/abi-linux
-          unzip -q -o "$nupkg" "runtimes/linux-x64/native/libe_sqlite3.so" -d work/abi-linux
-          so="work/abi-linux/runtimes/linux-x64/native/libe_sqlite3.so"
-          readelf -d "$so" | grep -E "SONAME.*\[libe_sqlite3\.so\]"
-          readelf --version-info "$so" | python3 -c '
-          import re, sys
-          data = sys.stdin.read()
-          versions = [
-              (int(m[0]), int(m[1]), int(m[2] or 0))
-              for m in re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", data)
-          ]
-          if not versions:
-              raise SystemExit("No GLIBC_* symbol versions found")
-          max_ver = max(versions)
-          print(f"Max GLIBC symbol version: {max_ver}")
-          if max_ver > (2, 17, 0):
-              raise SystemExit(f"GLIBC requirement {max_ver} exceeds 2.17 floor")
-          '
+          python3 scripts/verify_package_binaries.py --nupkg "$nupkg" --mode portable
+          python3 scripts/verify_package_binaries.py --nupkg "$nupkg" --mode linux
 
-      - name: Inspect macOS dylib install_name
+      - name: Verify Linux musl execution inside Alpine Docker container
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          pkg_id="${{ env.PACKAGE_ID }}"
+          pkg_ver="${{ needs.resolve-version.outputs.package_version }}"
+          sql_ver="${{ needs.resolve-version.outputs.sqlite_version }}"
+          dist_path="$PWD/dist"
+
+          dotnet restore tests/SmokeTest/SmokeTest.csproj \
+            --packages "$PWD/work/nuget-cache-alpine" \
+            -r linux-musl-x64 \
+            -p:RestoreAdditionalProjectSources="$dist_path" \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver"
+          dotnet publish --no-restore tests/SmokeTest/SmokeTest.csproj \
+            -r linux-musl-x64 \
+            --self-contained false \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver" \
+            -o "$PWD/work/out-alpine-sds"
+
+          dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj \
+            --packages "$PWD/work/nuget-cache-alpine" \
+            -p:TestProfile=net8-v2 \
+            -r linux-musl-x64 \
+            -p:RestoreAdditionalProjectSources="$dist_path" \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver"
+          dotnet publish --no-restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj \
+            -p:TestProfile=net8-v2 \
+            -r linux-musl-x64 \
+            --self-contained false \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver" \
+            -o "$PWD/work/out-alpine-ms"
+
+          docker run --rm -v "$PWD/work/out-alpine-sds:/app:ro" mcr.microsoft.com/dotnet/runtime:8.0-alpine \
+            dotnet /app/SmokeTest.dll "$sql_ver"
+          docker run --rm -v "$PWD/work/out-alpine-ms:/app:ro" mcr.microsoft.com/dotnet/runtime:8.0-alpine \
+            dotnet /app/MsDataSqliteTest.dll "$sql_ver"
+
+      - name: Audit all Apple dylib and iOS static archive ABIs and symbols (macOS)
         if: matrix.os == 'macos-15'
         run: |
           set -euo pipefail
           nupkg="dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
-          mkdir -p work/abi-macos
-          unzip -q -o "$nupkg" "runtimes/osx-arm64/native/libe_sqlite3.dylib" "runtimes/osx-x64/native/libe_sqlite3.dylib" -d work/abi-macos
-          for arch in osx-arm64 osx-x64; do
-            dylib="work/abi-macos/runtimes/${arch}/native/libe_sqlite3.dylib"
-            otool -D "$dylib"
-            otool -D "$dylib" | grep -q "^@rpath/libe_sqlite3\.dylib$"
-          done
+          python3 scripts/verify_package_binaries.py --nupkg "$nupkg" --mode macos
+
+  verify-wasm:
+    needs: [resolve-version, pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tfm: net8.0
+            dotnet_version: "8.0.x"
+          - tfm: net9.0
+            dotnet_version: "9.0.x"
+          - tfm: net10.0
+            dotnet_version: "10.0.x"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ matrix.dotnet_version }}
+
+      - name: Install wasm-tools workload
+        run: dotnet workload install wasm-tools
+
+      - name: Download NuGet package
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-package
+          path: dist
+
+      - name: Build and relink WasmTest with packaged e_sqlite3.a (${{ matrix.tfm }})
+        run: |
+          set -euo pipefail
+          node --version
+          dist_path="$PWD/dist"
+          pkg_id="${{ env.PACKAGE_ID }}"
+          pkg_ver="${{ needs.resolve-version.outputs.package_version }}"
+          sql_ver="${{ needs.resolve-version.outputs.sqlite_version }}"
+
+          dotnet restore tests/WasmTest/WasmTest.csproj \
+            --packages "$PWD/work/nuget-cache-wasm" \
+            -p:TestTargetFramework="${{ matrix.tfm }}" \
+            -p:RestoreAdditionalProjectSources="$dist_path" \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver"
+
+          dotnet publish --no-restore tests/WasmTest/WasmTest.csproj \
+            -c Release \
+            -p:TestTargetFramework="${{ matrix.tfm }}" \
+            -p:NativePackageId="$pkg_id" \
+            -p:NativePackageVersion="$pkg_ver" \
+            -o "$PWD/work/wasm-pub"
+
+          main_js="$(find "$PWD/work/wasm-pub" -name main.mjs | head -n 1)"
+          if [[ -z "$main_js" ]]; then
+            echo "::error::Could not find main.mjs in WASM publish output"
+            find "$PWD/work/wasm-pub" -maxdepth 4
+            exit 1
+          fi
+          bundle_dir="$(dirname "$main_js")"
+          test -f "$bundle_dir/_framework/dotnet.native.wasm"
+          echo "Running WASM bundle at $bundle_dir"
+          (cd "$bundle_dir" && node main.mjs "$sql_ver")
 
   publish:
-    needs: [resolve-version, pack, verify]
+    needs: [resolve-version, pack, verify, verify-wasm]
     if: >-
       github.event_name != 'pull_request' &&
       (needs.resolve-version.outputs.publish_nuget == 'true' || needs.resolve-version.outputs.create_release == 'true')
@@ -597,7 +816,8 @@ jobs:
           body: |
             Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**.
 
-            - **Windows** (`win-x64`, `win-x86`, `win-arm64`): official `sqlite.org` prebuilt DLLs (SHA3-256 verified)
+            - **Windows (x64, x86)**: official `sqlite.org` prebuilt DLLs (SHA3-256 verified)
+            - **Windows (ARM64)**: compiled from the official `sqlite.org` amalgamation via MSVC `/MT` static CRT (`KERNEL32.dll` only) for full `SESSION` / `PREUPDATE_HOOK` / `RBU` parity (monitored for upstream prebuilt parity)
             - **Linux (glibc & musl)**, **macOS**, **MacCatalyst**, **Android**, **iOS**, **browser-wasm**: compiled from the official `sqlite.org` amalgamation with aligned compile options
             - Includes GitHub Build Provenance Attestation (`gh attestation verify`)
           files: |

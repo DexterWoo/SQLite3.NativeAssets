@@ -5,7 +5,7 @@
     <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
     <OutputType>Exe</OutputType>
     <WasmBuildNative>true</WasmBuildNative>
-    <WasmMainJSPath>main.mjs</WasmMainJSPath>
+    <WasmMainJSPath>wwwroot/main.mjs</WasmMainJSPath>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

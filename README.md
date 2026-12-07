@@ -114,7 +114,7 @@ By default (`Auto`), `.NET 5+` follows standard SDK rules and `.NET Framework 4.
 
 ## Blazor WebAssembly & iOS (Static Linking)
 
-- **Blazor WebAssembly (`net8.0`, `net9.0`, `net10.0`)**: `buildTransitive/net{8.0,9.0,10.0}/SQLite3.NativeAssets.targets` automatically registers `<NativeFileReference>` for the TFM-matched `runtimes/browser-wasm/nativeassets/netX.0/e_sqlite3.a` compiled with the exact .NET `wasm-tools` Emscripten toolchain (preventing Emscripten symbol/ABI mismatches). Install the workload (`dotnet workload install wasm-tools`) and enable native relinking in your Blazor project:
+- **Blazor WebAssembly (`net8.0`, `net9.0`, `net10.0`, `net11.0`)**: `buildTransitive/net{8.0,9.0,10.0,11.0}/SQLite3.NativeAssets.targets` automatically registers `<NativeFileReference>` for the TFM-matched `runtimes/browser-wasm/nativeassets/netX.0/e_sqlite3.a` compiled with the exact .NET `wasm-tools` Emscripten toolchain (preventing Emscripten symbol/ABI mismatches). Install the workload (`dotnet workload install wasm-tools`) and enable native relinking in your Blazor project:
 
   ```xml
   <PropertyGroup>
@@ -149,9 +149,11 @@ Combine `<PublishAot>true</PublishAot>` with a single-RID publish (e.g. `dotnet 
 | **MacCatalyst** | `maccatalyst-x64`, `maccatalyst-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode) |
 | **Android** | `android-arm64`, `android-arm`, `android-x64`, `android-x86` | `libe_sqlite3.so` | Official amalgamation (Android NDK API 21, 16 KB page-aligned) |
 | **iOS** | `ios-arm64`, `iossimulator-arm64`, `iossimulator-x64` | `e_sqlite3.a` | Official amalgamation (Xcode) |
-| **Browser WASM** | `browser-wasm` (`net8.0`, `net9.0`, `net10.0`) | `e_sqlite3.a` | Official amalgamation (.NET `wasm-tools` Emscripten) |
+| **Browser WASM** | `browser-wasm` (`net8.0`, `net9.0`, `net10.0`, `net11.0`) | `e_sqlite3.a` | Official amalgamation (.NET `wasm-tools` Emscripten) |
 
 > **Why `win-arm64` is compiled from the official amalgamation:** Upstream `sqlite.org` currently builds its prebuilt `sqlite-dll-win-arm64` zip with a different recipe from `win-x64`/`win-x86` — omitting `SQLITE_ENABLE_SESSION`, `SQLITE_ENABLE_PREUPDATE_HOOK`, and `SQLITE_ENABLE_RBU` (79 exported symbols, including `sqlite3session_*` / `sqlite3changeset_*` / `sqlite3changegroup_*` APIs bound by `System.Data.SQLite`). To guarantee full feature parity and zero migration regressions from `SourceGear.sqlite3`, `win-arm64` is built in CI from the SHA3-256-verified official `sqlite-amalgamation` using MSVC ARM64 with `/MT` static CRT (no Visual C++ Redistributable dependency — importing only `KERNEL32.dll`, identical to the official `win-x64` / `win-x86` DLLs). CI monitors upstream `sqlite-dll-win-arm64` on every build and will switch back to the official prebuilt binary once upstream reaches full parity.
+>
+> **Note on `.NET 11` and future `.NET 12+`:** Desktop, server, and mobile targets (`.dll`, `.so`, `.dylib`, iOS `.a`) work across all `.NET 5+` releases — including `.NET 11` and future `.NET 12+` — via the package's `netstandard2.0` assets and MSBuild targets. Only `browser-wasm` requires a TFM-matched static archive built against each released .NET SDK's Emscripten ABI (currently `net8.0` through `net11.0`).
 
 ## Compile Options
 

@@ -263,6 +263,8 @@ jobs:
             dotnet_version: "9.0.x"
           - tfm: net10.0
             dotnet_version: "10.0.x"
+          - tfm: net11.0
+            dotnet_version: "11.0.x"
     steps:
       - uses: actions/checkout@v7
 
@@ -375,6 +377,7 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+            11.0.x
 
       - name: Download NuGet package
         uses: actions/download-artifact@v8
@@ -442,7 +445,7 @@ jobs:
             throw "Expected 0 native sqlite3 files in None mode, got: $($noneFiles -join ', ')"
           }
 
-      - name: Verify Microsoft.Data.Sqlite.Core + SQLitePCLRaw (net8-v2 and net10-v3)
+      - name: Verify Microsoft.Data.Sqlite.Core + SQLitePCLRaw (net8-v2, net10-v3, and net11-v3)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -452,7 +455,7 @@ jobs:
           $distPath = (Resolve-Path "dist").Path
           $pkgCache = Join-Path (Get-Location) "work/nuget-cache-msdata"
 
-          foreach ($profile in @("net8-v2", "net10-v3")) {
+          foreach ($profile in @("net8-v2", "net10-v3", "net11-v3")) {
             Write-Host "=== Testing MsDataSqliteTest ($profile) ==="
             dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
               --packages $pkgCache `
@@ -708,6 +711,8 @@ jobs:
             dotnet_version: "9.0.x"
           - tfm: net10.0
             dotnet_version: "10.0.x"
+          - tfm: net11.0
+            dotnet_version: "11.0.x"
     steps:
       - uses: actions/checkout@v7
 
@@ -768,7 +773,7 @@ jobs:
             exit 1
           fi
           bundle_dir="$(dirname "$main_js")"
-          if ! find "$bundle_dir" -name 'dotnet.native.wasm' | grep -q .; then
+          if ! find "$bundle_dir" -name 'dotnet.native*.wasm' | grep -q .; then
             echo "::error::dotnet.native.wasm not found under $bundle_dir"
             find "$bundle_dir" -maxdepth 3
             exit 1

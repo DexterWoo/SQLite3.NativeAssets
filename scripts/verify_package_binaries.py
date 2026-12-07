@@ -89,6 +89,13 @@ APPLE_STATIC_PLATFORMS = {
     "iossimulator-x64": ("x86_64", "IOSSIMULATOR"),
 }
 
+APPLE_PLATFORM_TOKENS: dict[str, tuple[str, ...]] = {
+    "MACOS": ("MACOS", "1"),
+    "MACCATALYST": ("MACCATALYST", "6"),
+    "IOS": ("IOS", "2"),
+    "IOSSIMULATOR": ("IOSSIMULATOR", "7"),
+}
+
 
 def run_text(cmd: list[str]) -> str:
     proc = subprocess.run(cmd, check=True, text=True, capture_output=True)
@@ -233,7 +240,7 @@ def verify_portable(runtimes_dir: Path, check_all: bool) -> None:
         verify_elf_header(so, elf_spec)
         print(f"[ok] ELF header {rid}: class={elf_spec[0]}, machine={elf_spec[2]}")
 
-    for tfm in ("net8.0", "net9.0", "net10.0"):
+    for tfm in ("net8.0", "net9.0", "net10.0", "net11.0"):
         archive = runtimes_dir / "browser-wasm" / "nativeassets" / tfm / "e_sqlite3.a"
         if not archive.exists():
             if check_all:
@@ -303,6 +310,26 @@ def verify_linux(runtimes_dir: Path) -> None:
         print(f"[ok] Android {rid}: SONAME ok, {len(load_lines)} LOAD segments 16KB aligned")
 
 
+def _assert_macho_platform(binary: Path, load_cmds: str, expected_platform: str) -> None:
+    tokens = APPLE_PLATFORM_TOKENS[expected_platform]
+    pattern = rf"\bplatform\s+(?:{'|'.join(re.escape(tok) for tok in tokens)})\b"
+    if re.search(pattern, load_cmds, re.IGNORECASE):
+        return
+    # Older deployment targets can emit LC_VERSION_MIN_* instead of LC_BUILD_VERSION.
+    if expected_platform == "MACOS" and "LC_VERSION_MIN_MACOSX" in load_cmds:
+        return
+    if expected_platform in ("IOS", "IOSSIMULATOR") and "LC_VERSION_MIN_IPHONEOS" in load_cmds:
+        return
+
+    relevant = [
+        line.strip()
+        for line in load_cmds.splitlines()
+        if any(k in line for k in ("LC_BUILD_VERSION", "LC_VERSION_MIN", "platform"))
+    ]
+    excerpt = "; ".join(relevant[:12]) if relevant else "<none>"
+    raise RuntimeError(f"{binary}: expected Mach-O platform {expected_platform}, saw: {excerpt}")
+
+
 def verify_macos(runtimes_dir: Path) -> None:
     for tool in ("lipo", "otool", "nm"):
         if not shutil.which(tool):
@@ -319,8 +346,7 @@ def verify_macos(runtimes_dir: Path) -> None:
             raise RuntimeError(f"{dylib}: unexpected install_name:\n{install_id}")
 
         load_cmds = run_text(["otool", "-l", str(dylib)])
-        if not re.search(rf"\bplatform\s+{re.escape(expected_platform)}\b", load_cmds):
-            raise RuntimeError(f"{dylib}: expected Mach-O platform {expected_platform}")
+        _assert_macho_platform(dylib, load_cmds, expected_platform)
 
         nm_out = run_text(["nm", "-gU", str(dylib)])
         missing_syms = [s for s in REQUIRED_EXPORTS if not re.search(rf"\b_{re.escape(s)}\b", nm_out)]
@@ -335,8 +361,7 @@ def verify_macos(runtimes_dir: Path) -> None:
             raise RuntimeError(f"{archive}: expected arch {arch}, got {archs}")
 
         load_cmds = run_text(["otool", "-l", str(archive)])
-        if not re.search(rf"\bplatform\s+{re.escape(expected_platform)}\b", load_cmds):
-            raise RuntimeError(f"{archive}: expected Mach-O platform {expected_platform}")
+        _assert_macho_platform(archive, load_cmds, expected_platform)
 
         nm_out = run_text(["nm", "-gU", str(archive)])
         missing_syms = [s for s in REQUIRED_EXPORTS if not re.search(rf"\b_{re.escape(s)}\b", nm_out)]

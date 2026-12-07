@@ -57,10 +57,11 @@ REQUIRED_NATIVE_FILES: tuple[str, ...] = (
     "ios-arm64/native/e_sqlite3.a",
     "iossimulator-arm64/native/e_sqlite3.a",
     "iossimulator-x64/native/e_sqlite3.a",
-    # Browser WASM (3)
+    # Browser WASM (4)
     "browser-wasm/nativeassets/net8.0/e_sqlite3.a",
     "browser-wasm/nativeassets/net9.0/e_sqlite3.a",
     "browser-wasm/nativeassets/net10.0/e_sqlite3.a",
+    "browser-wasm/nativeassets/net11.0/e_sqlite3.a",
 )
 
 

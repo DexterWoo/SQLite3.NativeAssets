@@ -4,6 +4,7 @@
     <TestProfile Condition="'$(TestProfile)' == ''">net8-v2</TestProfile>
     <TargetFramework Condition="'$(TestProfile)' == 'net8-v2'">net8.0</TargetFramework>
     <TargetFramework Condition="'$(TestProfile)' == 'net10-v3'">net10.0</TargetFramework>
+    <TargetFramework Condition="'$(TestProfile)' == 'net11-v3'">net11.0</TargetFramework>
     <TargetFramework Condition="'$(TestProfile)' == 'net48-v2'">net48</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -13,12 +14,12 @@
     <NativePackageVersion Condition="'$(NativePackageVersion)' == ''">*</NativePackageVersion>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(TestProfile)' == 'net10-v3'">
+  <ItemGroup Condition="'$(TestProfile)' == 'net10-v3' OR '$(TestProfile)' == 'net11-v3'">
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.0" />
     <PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="3.0.5" />
   </ItemGroup>
 
-  <ItemGroup Condition="'$(TestProfile)' != 'net10-v3'">
+  <ItemGroup Condition="'$(TestProfile)' != 'net10-v3' AND '$(TestProfile)' != 'net11-v3'">
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="9.0.0" />
     <PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.1.11" />
   </ItemGroup>

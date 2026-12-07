@@ -5,12 +5,15 @@ const dotnetPath = existsSync(new URL('./_framework/dotnet.js', import.meta.url)
   : './dotnet.js';
 
 const { dotnet } = await import(dotnetPath);
+const args = process.argv.slice(2);
 
 const { getConfig, runMain } = await dotnet
   .withDiagnosticTracing(false)
+  .withApplicationArguments(...args)
   .create();
 
 const config = getConfig();
-const args = process.argv.slice(2);
-const exitCode = await runMain(config.mainAssemblyName, args);
+const exitCode = config?.mainAssemblyName
+  ? await runMain(config.mainAssemblyName, args)
+  : await runMain();
 process.exit(exitCode);

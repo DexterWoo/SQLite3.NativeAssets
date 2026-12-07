@@ -1,4 +1,10 @@
-import { dotnet } from './_framework/dotnet.js';
+import { existsSync } from 'node:fs';
+
+const dotnetPath = existsSync(new URL('./_framework/dotnet.js', import.meta.url))
+  ? './_framework/dotnet.js'
+  : './dotnet.js';
+
+const { dotnet } = await import(dotnetPath);
 
 const { getConfig, runMain } = await dotnet
   .withDiagnosticTracing(false)

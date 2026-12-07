@@ -43,6 +43,20 @@ def find_dotnet_packs_roots() -> list[Path]:
     return unique
 
 
+def _find_bundled_node(packs_root: Path, major: str) -> str:
+    node_packs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Node.*"), reverse=True)
+    # Prefer Node bundled for the matching .NET major version, then any bundled Node, then PATH.
+    for prefer_matching in (True, False):
+        for node_pack in node_packs:
+            for vdir in sorted([p for p in node_pack.iterdir() if p.is_dir()], key=lambda p: p.name, reverse=True):
+                if prefer_matching and not vdir.name.startswith(f"{major}."):
+                    continue
+                for candidate in vdir.rglob("node"):
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        return str(candidate)
+    return shutil.which("node") or ""
+
+
 def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict[str, str]]:
     major = tfm.replace("net", "").split(".")[0]
     sdk_dir: Path | None = None
@@ -51,30 +65,27 @@ def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict
 
     for packs_root in find_dotnet_packs_roots():
         for pack in sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.*"), reverse=True):
-            # Prefer a pack matching the target .NET major version when multiple SDKs exist.
             ver_dirs = sorted(
-                [p for p in pack.iterdir() if p.is_dir()],
+                [p for p in pack.iterdir() if p.is_dir() and p.name.startswith(f"{major}.")],
                 key=lambda p: p.name,
                 reverse=True,
             )
             for vdir in ver_dirs:
-                if vdir.name.startswith(f"{major}.") or sdk_dir is None:
-                    candidate = vdir / "tools"
-                    if (candidate / "emscripten" / "emcc").exists() or (candidate / "emscripten" / "emcc.py").exists():
-                        sdk_dir = candidate
-                        pack_version = vdir.name
-                        packs_root_used = packs_root
-                        if vdir.name.startswith(f"{major}."):
-                            break
-            if sdk_dir and pack_version and pack_version.startswith(f"{major}."):
+                candidate = vdir / "tools"
+                if (candidate / "emscripten" / "emcc").exists() or (candidate / "emscripten" / "emcc.py").exists():
+                    sdk_dir = candidate
+                    pack_version = vdir.name
+                    packs_root_used = packs_root
+                    break
+            if sdk_dir:
                 break
-        if sdk_dir and pack_version and pack_version.startswith(f"{major}."):
+        if sdk_dir:
             break
 
-    if not sdk_dir or not packs_root_used:
+    if not sdk_dir or not packs_root_used or not pack_version:
         raise RuntimeError(
-            f"Could not find Microsoft.NET.Runtime.Emscripten.*.Sdk pack for {tfm}. "
-            "Run 'dotnet workload install wasm-tools' with the matching .NET SDK first."
+            f"Could not find Microsoft.NET.Runtime.Emscripten.*.Sdk pack matching .NET {major}.x for {tfm}. "
+            f"Pin global.json to .NET {major}.x and run 'dotnet workload install wasm-tools' first."
         )
 
     em_dir = sdk_dir / "emscripten"
@@ -88,15 +99,7 @@ def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict
     if (sdk_dir / "binaryen").is_dir():
         binaryen_root = sdk_dir / "binaryen"
 
-    # Locate bundled Node and Python packs if present.
-    node_exe = shutil.which("node") or ""
-    for node_pack in sorted(packs_root_used.glob("Microsoft.NET.Runtime.Emscripten.*.Node.*"), reverse=True):
-        for candidate in node_pack.rglob("node"):
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                node_exe = str(candidate)
-                break
-        if node_exe:
-            break
+    node_exe = _find_bundled_node(packs_root_used, major)
 
     em_cache = (work_dir / f"em-cache-{tfm}").resolve()
     em_cache.mkdir(parents=True, exist_ok=True)

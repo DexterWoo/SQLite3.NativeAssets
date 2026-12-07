@@ -274,8 +274,22 @@ jobs:
         with:
           dotnet-version: ${{ matrix.dotnet_version }}
 
-      - name: Install wasm-tools workload
-        run: dotnet workload install wasm-tools
+      - name: Pin .NET SDK for ${{ matrix.tfm }} and install wasm-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          major="${{ matrix.tfm }}"
+          major="${major#net}"
+          major="${major%%.*}"
+          sdk_ver="$(dotnet --list-sdks | awk -v m="${major}." '$1 ~ "^" m { v=$1 } END { print v }')"
+          if [[ -z "$sdk_ver" ]]; then
+            echo "::error::Could not find installed .NET ${major}.x SDK"
+            dotnet --list-sdks
+            exit 1
+          fi
+          printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$sdk_ver" > global.json
+          echo "Pinned SDK: $(dotnet --version)"
+          dotnet workload install wasm-tools
 
       - name: Build browser-wasm static archive for ${{ matrix.tfm }}
         run: |
@@ -479,6 +493,7 @@ jobs:
           dotnet restore tests/MsDataSqliteTest/MsDataSqliteTest.csproj `
             --packages $pkgCache `
             -p:TestProfile=net10-v3 `
+            -p:PublishAot=true `
             -r $aotRid `
             -p:RestoreAdditionalProjectSources=$distPath `
             -p:NativePackageId=$pkgId `
@@ -700,8 +715,22 @@ jobs:
         with:
           dotnet-version: ${{ matrix.dotnet_version }}
 
-      - name: Install wasm-tools workload
-        run: dotnet workload install wasm-tools
+      - name: Pin .NET SDK for ${{ matrix.tfm }} and install wasm-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          major="${{ matrix.tfm }}"
+          major="${major#net}"
+          major="${major%%.*}"
+          sdk_ver="$(dotnet --list-sdks | awk -v m="${major}." '$1 ~ "^" m { v=$1 } END { print v }')"
+          if [[ -z "$sdk_ver" ]]; then
+            echo "::error::Could not find installed .NET ${major}.x SDK"
+            dotnet --list-sdks
+            exit 1
+          fi
+          printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$sdk_ver" > global.json
+          echo "Pinned SDK: $(dotnet --version)"
+          dotnet workload install wasm-tools
 
       - name: Download NuGet package
         uses: actions/download-artifact@v8
@@ -739,7 +768,11 @@ jobs:
             exit 1
           fi
           bundle_dir="$(dirname "$main_js")"
-          test -f "$bundle_dir/_framework/dotnet.native.wasm"
+          if ! find "$bundle_dir" -name 'dotnet.native.wasm' | grep -q .; then
+            echo "::error::dotnet.native.wasm not found under $bundle_dir"
+            find "$bundle_dir" -maxdepth 3
+            exit 1
+          fi
           echo "Running WASM bundle at $bundle_dir"
           (cd "$bundle_dir" && node main.mjs "$sql_ver")
 

@@ -2,6 +2,7 @@
   <PropertyGroup>
     <TargetFramework Condition="'$(TestTargetFramework)' == ''">net8.0</TargetFramework>
     <TargetFramework Condition="'$(TestTargetFramework)' != ''">$(TestTargetFramework)</TargetFramework>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
     <OutputType>Exe</OutputType>
     <WasmBuildNative>true</WasmBuildNative>
     <WasmMainJSPath>main.mjs</WasmMainJSPath>

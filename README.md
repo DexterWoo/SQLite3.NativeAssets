@@ -40,13 +40,17 @@ Swap the package reference — no C# code changes needed:
 
 ### 3. With `Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw`
 
+`SQLitePCLRaw.provider.e_sqlite3` is a managed-only P/Invoke bridge (it contains no native binaries); `SQLite3.NativeAssets` replaces `SourceGear.sqlite3` / `SQLitePCLRaw.lib.e_sqlite3` without pulling in `SQLitePCLRaw.bundle_e_sqlite3`.
+
 ```xml
 <ItemGroup>
-  <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="9.0.0" />
+  <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.0" />
   <PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="3.0.5" />
   <PackageReference Include="SQLite3.NativeAssets" Version="3.*" />
 </ItemGroup>
 ```
+
+*(For `Microsoft.Data.Sqlite.Core` 9.x on `SQLitePCLRaw.core` 2.x, pair it with `SQLitePCLRaw.provider.e_sqlite3` `2.1.11` instead of `3.x`.)*
 
 Register the provider once at application startup (because `Microsoft.Data.Sqlite.Core` does not auto-initialize a `SQLitePCLRaw` bundle):
 

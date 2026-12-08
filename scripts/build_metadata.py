@@ -127,10 +127,11 @@ def write_elf_provenance_c(
     commit: str = "",
     rid: str = "",
 ) -> Path:
-    """Write a companion C unit emitting standard ELF .comment provenance via #ident."""
+    """Write a companion C unit emitting standard ELF .comment provenance via assembler .ident."""
     comment = format_provenance_comment(sqlite_version, package_version, commit, rid)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(f'#ident "{_c_escape(comment)}"\n', encoding="utf-8")
+    # Use assembler .ident directly so ELF .comment is emitted even when toolchains (e.g. zig cc) pass -fno-ident.
+    dest.write_text(f'__asm__(".ident \\"{_c_escape(comment)}\\"");\n', encoding="utf-8")
     return dest
 
 

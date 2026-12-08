@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Shared native binary version and build-provenance metadata helpers."""
+"""Shared native binary version, build-provenance, and toolchain build-info helpers."""
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 PACKAGE_ID = "SQLite3.NativeAssets"
@@ -229,4 +232,64 @@ def write_apple_provenance_c(
         f'"{_c_escape(comment)}";\n',
         encoding="utf-8",
     )
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility & toolchain build-info
+# ---------------------------------------------------------------------------
+
+_RUNNER_ENV_KEYS = ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_ENVIRONMENT")
+
+
+def deterministic_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an environment that makes archivers and toolchains emit timestamp-free output."""
+    env = dict(os.environ if base is None else base)
+    env["ZERO_AR_DATE"] = "1"  # Apple ar/libtool: zero member mtimes
+    env["SOURCE_DATE_EPOCH"] = env.get("SOURCE_DATE_EPOCH", "0")
+    return env
+
+
+def tool_version(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    """Return the first non-empty line a tool prints for its version banner (stdout or stderr)."""
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return f"<unavailable: {exc}>"
+    lines = [ln.strip() for ln in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines() if ln.strip()]
+    # Prefer an explicit version banner (e.g. MSVC prints usage on stdout and its banner on stderr).
+    for line in lines:
+        if "version" in line.lower():
+            return line
+    return lines[0] if lines else "<unknown>"
+
+
+def collect_runner_info() -> dict[str, str]:
+    info = {k: os.environ[k] for k in _RUNNER_ENV_KEYS if os.environ.get(k)}
+    info["platform"] = platform.platform()
+    info["python"] = sys.version.split()[0]
+    return info
+
+
+def write_buildinfo(
+    output_root: Path,
+    name: str,
+    source: dict,
+    toolchain: dict,
+    build_url: str = "",
+    commit: str = "",
+) -> Path:
+    """Write artifacts/buildinfo/<name>.json describing the exact inputs needed to reproduce a build."""
+    dest = output_root / "buildinfo" / f"{name}.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "name": name,
+        "buildUrl": resolve_build_url(build_url),
+        "commit": commit,
+        "source": source,
+        "runner": collect_runner_info(),
+        "toolchain": toolchain,
+    }
+    dest.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    print(f"[info] Build info -> {dest}", flush=True)
     return dest

@@ -10,8 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from build_metadata import deterministic_env, resolve_build_url, resolve_short_commit, tool_version, write_buildinfo
 from sqlite_upstream import (
-    download_amalgamation,
+    download_amalgamation_info,
     get_latest_version,
     load_common_flags,
 )
@@ -57,7 +58,7 @@ def _find_bundled_node(packs_root: Path, major: str) -> str:
     return shutil.which("node") or ""
 
 
-def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict[str, str]]:
+def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict[str, str], str]:
     major = tfm.replace("net", "").split(".")[0]
     sdk_dir: Path | None = None
     pack_version: str | None = None
@@ -118,24 +119,27 @@ def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict
         encoding="utf-8",
     )
 
-    env = os.environ.copy()
+    env = deterministic_env()
     env["EM_CONFIG"] = str(em_config)
     env["EM_CACHE"] = str(em_cache)
     print(f"[info] Using Emscripten pack {pack_version} at {em_dir}")
-    return emcc, emar, env
+    return emcc, emar, env, pack_version
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build browser-wasm e_sqlite3.a via .NET Emscripten pack.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--tfm", required=True, help="Target framework, e.g. net8.0, net9.0, net10.0")
+    parser.add_argument("--commit", default="", help="Git commit SHA recorded in build info")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in build info")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     version = args.version or get_latest_version()
-    sqlite3_c = download_amalgamation(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir)
+    sqlite3_c = source.sqlite3_c
 
     common_flags = [
         f for f in load_common_flags(repo_root) if not f.startswith("-DSQLITE_THREADSAFE=")
@@ -144,9 +148,10 @@ def main() -> int:
         *common_flags,
         "-DSQLITE_THREADSAFE=0",
         "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+        f"-ffile-prefix-map={args.work_dir.resolve()}=.",
     ]
 
-    emcc, emar, env = resolve_emscripten_tools(args.tfm, args.work_dir)
+    emcc, emar, env, pack_version = resolve_emscripten_tools(args.tfm, args.work_dir)
 
     obj_dir = args.work_dir / "obj" / f"browser-wasm-{args.tfm}"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +178,21 @@ def main() -> int:
     if out_a.read_bytes()[:8] != b"!<arch>\n":
         raise RuntimeError(f"{out_a} is not a valid static archive (.a)")
     print(f"[ok] browser-wasm/{args.tfm} -> {out_a} ({out_a.stat().st_size:,} bytes)")
+
+    write_buildinfo(
+        args.output,
+        f"wasm-{args.tfm}",
+        source=source.to_dict(),
+        toolchain={
+            "compiler": "Emscripten (.NET wasm-tools)",
+            "emscriptenPack": pack_version,
+            "emcc": tool_version([str(emcc), "--version"], env),
+            "dotnet": tool_version(["dotnet", "--version"]),
+            "flags": wasm_flags[:-1],
+        },
+        build_url=args.build_url,
+        commit=resolve_short_commit(args.commit, repo_root),
+    )
     return 0
 
 

@@ -9,6 +9,8 @@
 
 Cross-platform native SQLite (`e_sqlite3`) NuGet package — a drop-in, always-up-to-date alternative to `SourceGear.sqlite3` for **System.Data.SQLite 2.0+** and **SQLitePCLRaw** (`Microsoft.Data.Sqlite`), automatically synchronized with upstream [sqlite.org](https://sqlite.org/) releases.
 
+**Don't trust us — verify us.** Every binary is compiled from upstream source cross-verified against four independent sources, is **bit-for-bit reproducible**, and carries a public SLSA provenance attestation. One command proves a release end-to-end — see [Verifiable & Reproducible Builds](#verifiable--reproducible-builds).
+
 ## Quick Start
 
 ### 1. With `System.Data.SQLite` 2.0+
@@ -171,13 +173,68 @@ See [`build/common-flags.txt`](https://github.com/DexterWoo/SQLite3.NativeAssets
 
 Package versions mirror the upstream SQLite version (`MAJOR.MINOR.PATCH`, e.g. `3.54.1`). If a packaging-only update is required for an existing SQLite release, a fourth segment is appended (e.g. `3.54.1.1`).
 
-## Provenance & Verification
+## Verifiable & Reproducible Builds
 
-Every release publishes `SHA256SUMS.txt`, a binary manifest (`manifest.json`), and a GitHub Build Provenance Attestation. You can cryptographically verify any downloaded `.nupkg` using the GitHub CLI:
+Anyone can trace every binary in this package back to the exact upstream SQLite source and the exact build recipe that produced it, at any time, without having to trust this project. Each claim is backed by a party other than us:
+
+| Claim | Evidence | Who vouches for it |
+| :--- | :--- | :--- |
+| **The source is genuine upstream SQLite** | Before anything is compiled, the amalgamation's SHA3-256 and its `SQLITE_SOURCE_ID` check-in hash are cross-checked against four sources. The build fails on any disagreement. | sqlite.org download page · sqlite.org [Fossil repository](https://sqlite.org/src) · [github.com/sqlite/sqlite](https://github.com/sqlite/sqlite) mirror · the committed [`build/sqlite-source-lock.json`](https://github.com/DexterWoo/SQLite3.NativeAssets/blob/main/build/sqlite-source-lock.json) |
+| **The binaries are exactly what the recipe produces** | Every platform is built **twice, on two separate fresh runners**. Packing only proceeds when all binaries are **bit-for-bit identical**, and you can rebuild and compare them yourself. | Independent rebuilders (including you) |
+| **The package came from this repository's workflow at a specific commit** | SLSA v1 provenance attestations cover the `.nupkg`, `manifest.json`, **and every individual native binary**. They are recorded in the public Sigstore Rekor transparency log, which is permanent and does not depend on GitHub's log retention. | GitHub (OIDC signer) · Sigstore |
+| **NuGet.org serves the same bytes** | The NuGet.org package is identical to the attested GitHub Release apart from NuGet's own repository signature, which is itself verifiable. | NuGet.org |
+| **The library your app loads is the verified check-in** | `SELECT sqlite_source_id();` returns the cross-verified check-in, and CI asserts this on Windows x64/ARM64, Linux, and macOS. | Your app, at runtime |
+
+**What each release records.** The attested `manifest.json` contains:
+
+- the SHA-256 of every file
+- the upstream URL, SHA3-256, and source ID, plus the URLs of the sources used to verify them
+- the exact toolchain versions (MSVC and Windows SDK, Zig, Android NDK, Xcode and SDKs, Emscripten)
+- the runner image versions
+- the Git commit and the CI run URL
+
+Each binary also carries its own fingerprint: Windows `FileDescription` and `Comments`, the ELF `.comment` section on Linux and Android, and a Mach-O provenance section on Apple platforms.
+
+**Build hygiene:**
+
+- Runner images are pinned (`windows-2025-vs2026`, `ubuntu-26.04`, `macos-15`).
+- Every GitHub Action is pinned to a full commit SHA, and Dependabot keeps the pins current.
+- The Zig toolchain is verified by SHA-256.
+- Builds are made deterministic with MSVC `/Brepro`, `-ffile-prefix-map`, and `ZERO_AR_DATE`.
+
+### Verify a release yourself
 
 ```bash
-gh attestation verify SQLite3.NativeAssets.<version>.nupkg --repo DexterWoo/SQLite3.NativeAssets
+git clone https://github.com/DexterWoo/SQLite3.NativeAssets && cd SQLite3.NativeAssets
+
+# One command: attestations, manifest, NuGet.org parity + signature, upstream check-in
+python scripts/verify_release.py --version <version>
+
+# Also compare the exact .nupkg in your own NuGet cache
+python scripts/verify_release.py --version <version> \
+  --nupkg ~/.nuget/packages/sqlite3.nativeassets/<version>/sqlite3.nativeassets.<version>.nupkg
 ```
+
+Verify a single binary you shipped (for example, a DLL from your app's output folder):
+
+```bash
+gh attestation verify e_sqlite3.dll --repo DexterWoo/SQLite3.NativeAssets
+```
+
+Rebuild a platform from source and compare it bit-for-bit with the release. Use the commit and toolchain versions listed in `manifest.json`; a different compiler version will produce different bytes.
+
+```bash
+git checkout <commit from manifest.json>
+python scripts/reproduce.py release --version <version> --platform windows   # or linux | android | apple
+```
+
+Re-check the upstream source independently:
+
+```bash
+python scripts/verify_upstream_source.py --version <sqlite-version>
+```
+
+> **Note:** Releases built after `3.55.0` carry the full evidence chain: source evidence, per-binary attestations, and the reproducibility guarantee. Earlier releases carry the package-level attestation only.
 
 ## License
 

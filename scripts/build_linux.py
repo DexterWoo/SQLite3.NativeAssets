@@ -11,7 +11,14 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from build_metadata import resolve_build_url, resolve_short_commit, write_elf_provenance_c
+from build_metadata import (
+    deterministic_env,
+    resolve_build_url,
+    resolve_short_commit,
+    tool_version,
+    write_buildinfo,
+    write_elf_provenance_c,
+)
 from sqlite_upstream import (
     download_amalgamation_info,
     get_latest_version,
@@ -72,7 +79,7 @@ def build_one(
         source_sha3_256=source_sha3_256,
     )
 
-    env = os.environ.copy()
+    env = deterministic_env()
     env["ZIG_LOCAL_CACHE_DIR"] = str((work_dir / "zig-cache" / rid).resolve())
     env["ZIG_GLOBAL_CACHE_DIR"] = str((work_dir / "zig-global-cache").resolve())
 
@@ -84,6 +91,7 @@ def build_one(
         "-shared",
         "-fPIC",
         "-s",
+        f"-ffile-prefix-map={work_dir.resolve()}=.",
         *common_flags,
         "-Wl,-soname,libe_sqlite3.so",
         str(sqlite3_c),
@@ -123,7 +131,8 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    sqlite3_c, source_entry = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir)
+    sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
 
     selected = (
@@ -148,9 +157,9 @@ def main() -> int:
                 version,
                 package_version,
                 commit,
-                source_entry.url,
+                source.url,
                 build_url,
-                source_entry.sha3_256,
+                source.sha3_256,
                 args.output,
                 args.work_dir,
             )
@@ -159,6 +168,20 @@ def main() -> int:
         for fut in as_completed(futures):
             rid, out_so, size = fut.result()
             print(f"[ok] {rid} -> {out_so} ({size:,} bytes)", flush=True)
+
+    write_buildinfo(
+        args.output,
+        "linux",
+        source=source.to_dict(),
+        toolchain={
+            "compiler": "zig cc",
+            "zig": tool_version([args.zig, "version"]),
+            "flags": common_flags,
+            "targets": {rid: LINUX_TARGETS[rid][0] for rid in selected},
+        },
+        build_url=build_url,
+        commit=commit,
+    )
 
     return 0
 

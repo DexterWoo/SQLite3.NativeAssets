@@ -139,6 +139,18 @@ def main() -> int:
     parser.add_argument("--sqlite-version", required=True, help="Upstream SQLite version, e.g. 3.54.1")
     parser.add_argument("--package-version", default="", help="NuGet version (defaults to --sqlite-version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for repository provenance")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in manifest.json")
+    parser.add_argument(
+        "--source-evidence",
+        type=Path,
+        default=None,
+        help="JSON evidence record from verify_upstream_source.py (embedded in manifest.json)",
+    )
+    parser.add_argument(
+        "--reproducible",
+        action="store_true",
+        help="Record that every binary was reproduced bit-for-bit on an independent runner",
+    )
     parser.add_argument("--artifacts", type=Path, required=True, help="Directory containing runtimes/")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for .nupkg")
     parser.add_argument("--staging", type=Path, default=Path("staging"), help="Staging directory")
@@ -309,32 +321,50 @@ def main() -> int:
         raise RuntimeError(f"Expected package not found: {nupkg}")
 
     # Emit checksums and manifest
+    native_entries = [
+        {
+            "path": p.relative_to(args.staging).as_posix(),
+            "size": p.stat().st_size,
+            "sha256": sha256_file(p),
+        }
+        for p in sorted((args.staging / "runtimes").rglob("*"))
+        if p.is_file()
+    ]
+    buildinfo_dir = args.artifacts / "buildinfo"
+    toolchains = {
+        p.stem: json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted(buildinfo_dir.glob("*.json"))
+    } if buildinfo_dir.is_dir() else {}
+    source_evidence = (
+        json.loads(args.source_evidence.read_text(encoding="utf-8"))
+        if args.source_evidence and args.source_evidence.is_file()
+        else {}
+    )
+    build_url = args.build_url.strip() or next(
+        (tc.get("buildUrl", "") for tc in toolchains.values() if tc.get("buildUrl")), ""
+    )
+
     manifest = {
         "packageId": pkg_id,
         "packageVersion": pkg_version,
         "sqliteVersion": args.sqlite_version,
         "commit": commit_sha,
+        "buildUrl": build_url,
+        "reproducible": bool(args.reproducible),
+        "source": source_evidence,
         "rids": rids,
-        "files": [
-            {
-                "path": p.relative_to(args.staging).as_posix(),
-                "size": p.stat().st_size,
-                "sha256": sha256_file(p),
-            }
-            for p in sorted((args.staging / "runtimes").rglob("*"))
-            if p.is_file()
-        ],
+        "files": native_entries,
         "nupkg": {
             "name": nupkg.name,
             "size": nupkg.stat().st_size,
             "sha256": sha256_file(nupkg),
         },
+        "toolchains": toolchains,
     }
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    (args.output / "SHA256SUMS.txt").write_text(
-        f"{manifest['nupkg']['sha256']}  {nupkg.name}\n",
-        encoding="utf-8",
-    )
+    sums = [f"{manifest['nupkg']['sha256']}  {nupkg.name}"]
+    sums += [f"{e['sha256']}  {e['path']}" for e in native_entries]
+    (args.output / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
     print(
         f"[ok] Packed {nupkg} ({nupkg.stat().st_size:,} bytes) with "

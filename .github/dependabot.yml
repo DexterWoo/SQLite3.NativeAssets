@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Keeps the full-commit-SHA action pins in .github/workflows/ current (version comments are updated too).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

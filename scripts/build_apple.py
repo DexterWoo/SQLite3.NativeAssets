@@ -11,10 +11,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from build_metadata import (
+    deterministic_env,
     parse_version_quad,
     resolve_build_url,
     resolve_short_commit,
+    tool_version,
     write_apple_provenance_c,
+    write_buildinfo,
 )
 from sqlite_upstream import (
     download_amalgamation_info,
@@ -86,6 +89,7 @@ def build_dylib(
         "clang",
         "-dynamiclib",
         "-fPIC",
+        f"-ffile-prefix-map={work_dir.resolve()}=.",
         *extra_flags,
         *common_flags,
         "-install_name",
@@ -99,9 +103,10 @@ def build_dylib(
         "-o",
         str(out_dylib),
     ]
+    env = deterministic_env()
     print(f"[build] {rid} (dylib {current_ver})", flush=True)
-    subprocess.run(cmd, check=True)
-    subprocess.run(["xcrun", "strip", "-x", str(out_dylib)], check=True)
+    subprocess.run(cmd, check=True, env=env)
+    subprocess.run(["xcrun", "strip", "-x", str(out_dylib)], check=True, env=env)
     validate_macho(out_dylib)
     return rid, out_dylib, out_dylib.stat().st_size
 
@@ -143,12 +148,14 @@ def build_static_a(
         source_sha3_256=source_sha3_256,
     )
 
+    prefix_map = f"-ffile-prefix-map={work_dir.resolve()}=."
     cmd = [
         "xcrun",
         "--sdk",
         sdk,
         "clang",
         "-c",
+        prefix_map,
         *extra_flags,
         *common_flags,
         "-DSQLITE_OMIT_LOAD_EXTENSION=1",
@@ -162,16 +169,19 @@ def build_static_a(
         sdk,
         "clang",
         "-c",
+        prefix_map,
         *extra_flags,
         "-O2",
         str(provenance_c),
         "-o",
         str(prov_obj),
     ]
+    env = deterministic_env()
     print(f"[build] {rid} (static archive)", flush=True)
-    subprocess.run(cmd, check=True)
-    subprocess.run(prov_cmd, check=True)
-    subprocess.run(["xcrun", "ar", "rcs", str(out_a), str(obj_file), str(prov_obj)], check=True)
+    subprocess.run(cmd, check=True, env=env)
+    subprocess.run(prov_cmd, check=True, env=env)
+    # ZERO_AR_DATE=1 (deterministic_env) zeroes member timestamps so archives are byte-reproducible.
+    subprocess.run(["xcrun", "ar", "rcs", str(out_a), str(obj_file), str(prov_obj)], check=True, env=env)
     validate_archive(out_a)
     return rid, out_a, out_a.stat().st_size
 
@@ -192,7 +202,8 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    sqlite3_c, source_entry = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir)
+    sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
 
     macosx_sdk = xcrun_sdk_path("macosx")
@@ -203,7 +214,7 @@ def main() -> int:
         f"{macosx_sdk}/System/iOSSupport/System/Library/Frameworks",
     ]
 
-    meta_args = (version, package_version, commit, source_entry.url, build_url, source_entry.sha3_256, args.work_dir, args.output)
+    meta_args = (version, package_version, commit, source.url, build_url, source.sha3_256, args.work_dir, args.output)
     tasks = [
         # macOS
         (build_dylib, ("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, *meta_args)),
@@ -222,6 +233,26 @@ def main() -> int:
         for fut in as_completed(futures):
             rid, out_path, size = fut.result()
             print(f"[ok] {rid} -> {out_path} ({size:,} bytes)", flush=True)
+
+    write_buildinfo(
+        args.output,
+        "apple",
+        source=source.to_dict(),
+        toolchain={
+            "compiler": "Xcode clang",
+            "xcode": " ".join(
+                subprocess.run(["xcodebuild", "-version"], capture_output=True, text=True, check=False).stdout.split()
+            ),
+            "clang": tool_version(["xcrun", "clang", "--version"]),
+            "sdks": {
+                sdk: tool_version(["xcrun", "--sdk", sdk, "--show-sdk-version"])
+                for sdk in ("macosx", "iphoneos", "iphonesimulator")
+            },
+            "flags": common_flags,
+        },
+        build_url=build_url,
+        commit=commit,
+    )
 
     return 0
 

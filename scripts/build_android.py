@@ -10,7 +10,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_metadata import resolve_build_url, resolve_short_commit, write_elf_provenance_c
+from build_metadata import (
+    deterministic_env,
+    resolve_build_url,
+    resolve_short_commit,
+    tool_version,
+    write_buildinfo,
+    write_elf_provenance_c,
+)
 from sqlite_upstream import (
     download_amalgamation_info,
     get_latest_version,
@@ -58,6 +65,16 @@ def validate_elf(path: Path) -> None:
         raise RuntimeError(f"{path} is not a valid ELF binary")
 
 
+def ndk_revision(ndk_bin: Path) -> str:
+    # <ndk>/toolchains/llvm/prebuilt/<host>/bin -> <ndk>/source.properties
+    props = ndk_bin.parents[3] / "source.properties"
+    if props.is_file():
+        for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Pkg.Revision"):
+                return line.split("=", 1)[1].strip()
+    return "<unknown>"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Android libe_sqlite3.so via Android NDK.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
@@ -74,10 +91,12 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    sqlite3_c, source_entry = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir)
+    sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
     ndk_bin = find_ndk_bin(args.ndk_home)
     strip_tool = ndk_bin / "llvm-strip"
+    env = deterministic_env()
 
     for rid, compiler_name in ANDROID_TARGETS.items():
         compiler = ndk_bin / compiler_name
@@ -94,15 +113,16 @@ def main() -> int:
             package_version=package_version,
             commit=commit,
             rid=rid,
-            source_url=source_entry.url,
+            source_url=source.url,
             build_url=build_url,
-            source_sha3_256=source_entry.sha3_256,
+            source_sha3_256=source.sha3_256,
         )
 
         cmd = [
             str(compiler),
             "-shared",
             "-fPIC",
+            f"-ffile-prefix-map={args.work_dir.resolve()}=.",
             *common_flags,
             "-Wl,-soname,libe_sqlite3.so",
             # Required for Android 15+ 16 KB page-size compatibility on Google Play.
@@ -116,11 +136,27 @@ def main() -> int:
             "-ldl",
         ]
         print(f"[build] {rid} ({compiler.name})")
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, env=env)
         if strip_tool.exists():
-            subprocess.run([str(strip_tool), "--strip-unneeded", str(out_so)], check=True)
+            subprocess.run([str(strip_tool), "--strip-unneeded", str(out_so)], check=True, env=env)
         validate_elf(out_so)
         print(f"[ok] {rid} -> {out_so} ({out_so.stat().st_size:,} bytes)")
+
+    write_buildinfo(
+        args.output,
+        "android",
+        source=source.to_dict(),
+        toolchain={
+            "compiler": "Android NDK clang",
+            "ndk": ndk_revision(ndk_bin),
+            "clang": tool_version([str(ndk_bin / ANDROID_TARGETS["android-arm64"]), "--version"]),
+            "apiLevel": ANDROID_API_LEVEL,
+            "flags": common_flags,
+            "targets": ANDROID_TARGETS,
+        },
+        build_url=build_url,
+        commit=commit,
+    )
 
     return 0
 

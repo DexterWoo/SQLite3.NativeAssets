@@ -22,6 +22,14 @@ DOWNLOAD_PAGE_URL = "https://sqlite.org/download.html"
 CHRONOLOGY_URL = "https://sqlite.org/chronology.html"
 USER_AGENT = "SQLite3.NativeAssets-Builder/1.0 (+https://github.com/DexterWoo/SQLite3.NativeAssets)"
 
+SOURCE_LOCK_FILE = Path(__file__).resolve().parent.parent / "build" / "sqlite-source-lock.json"
+# Optional externally verified expectations (exported by the CI cross-verification job).
+ENV_EXPECTED_SHA3 = "SQLITE_EXPECTED_SHA3_256"
+ENV_EXPECTED_SOURCE_ID = "SQLITE_EXPECTED_SOURCE_ID"
+
+_SOURCE_ID_RE = re.compile(r'#define\s+SQLITE_SOURCE_ID\s+"([^"]+)"')
+_CHECKIN_RE = re.compile(r"\b([0-9a-f]{64})\b")
+
 
 @dataclass(frozen=True)
 class ProductEntry:
@@ -241,25 +249,105 @@ def load_common_flags(repo_root: Path) -> list[str]:
     return flags
 
 
-def download_amalgamation_info(version: str, work_dir: Path) -> tuple[Path, ProductEntry]:
+@dataclass(frozen=True)
+class AmalgamationSource:
+    """A downloaded, hash-verified amalgamation together with its upstream identity."""
+
+    version: str
+    sqlite3_c: Path
+    url: str
+    size: int
+    sha3_256: str
+    source_id: str
+    pinned: bool
+
+    @property
+    def checkin(self) -> str:
+        return checkin_from_source_id(self.source_id)
+
+    def to_dict(self) -> dict:
+        return {
+            "version": self.version,
+            "url": self.url,
+            "size": self.size,
+            "sha3_256": self.sha3_256,
+            "sourceId": self.source_id,
+            "checkin": self.checkin,
+            "pinned": self.pinned,
+        }
+
+
+def load_source_lock(path: Path = SOURCE_LOCK_FILE) -> Dict[str, dict]:
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8")).get("versions", {})
+
+
+def parse_source_id(sqlite3_c: Path) -> str:
+    with sqlite3_c.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            match = _SOURCE_ID_RE.search(line)
+            if match:
+                return match.group(1).strip()
+    raise RuntimeError(f"SQLITE_SOURCE_ID not found in {sqlite3_c}")
+
+
+def checkin_from_source_id(source_id: str) -> str:
+    """Extract the 64-hex Fossil check-in hash; reject locally modified (non-canonical) source IDs."""
+    tokens = source_id.split()
+    if len(tokens) != 3 or not _CHECKIN_RE.fullmatch(tokens[2]):
+        raise RuntimeError(f"SQLITE_SOURCE_ID is not a canonical upstream check-in: '{source_id}'")
+    return tokens[2]
+
+
+def _require_equal(label: str, actual: str, expected: str, origin: str) -> None:
+    if expected and actual.lower() != expected.lower():
+        raise RuntimeError(f"{label} mismatch vs {origin}: expected '{expected}', got '{actual}'")
+
+
+def download_amalgamation_info(version: str, work_dir: Path) -> AmalgamationSource:
+    """Download the amalgamation and enforce every available expectation (live page, lock file, CI env)."""
     products = fetch_download_products()
     entry = find_product("sqlite-amalgamation", version, ".zip", products=products)
+    lock = load_source_lock().get(version, {})
+    env_sha3 = os.environ.get(ENV_EXPECTED_SHA3, "").strip()
+    env_source_id = os.environ.get(ENV_EXPECTED_SOURCE_ID, "").strip()
+
+    # Historical releases are no longer listed on download.html; then the pinned/verified hash is authoritative.
+    trusted_sha3 = entry.sha3_256 or lock.get("sha3_256", "") or env_sha3
+    if not trusted_sha3:
+        raise RuntimeError(f"No trusted SHA3-256 available for SQLite {version} amalgamation")
+    _require_equal("Amalgamation SHA3-256", trusted_sha3, lock.get("sha3_256", ""), "build/sqlite-source-lock.json")
+    _require_equal("Amalgamation SHA3-256", trusted_sha3, env_sha3, ENV_EXPECTED_SHA3)
+    entry = ProductEntry(entry.version, entry.relative_url, entry.size, trusted_sha3.lower())
+
     archive = download_and_verify(entry, work_dir / "downloads")
     extract_dir = work_dir / "src" / f"sqlite-amalgamation-{version_to_code(version)}"
     sqlite3_c = extract_dir / "sqlite3.c"
     if not sqlite3_c.exists():
         safe_extract_zip(archive, extract_dir.parent)
     if not sqlite3_c.exists():
-        matches = list((work_dir / "src").rglob("sqlite3.c"))
-        if not matches:
-            raise RuntimeError(f"sqlite3.c not found after extracting {archive}")
-        return matches[0], entry
-    return sqlite3_c, entry
+        raise RuntimeError(f"sqlite3.c not found after extracting {archive}")
+
+    source_id = parse_source_id(sqlite3_c)
+    checkin_from_source_id(source_id)
+    _require_equal("SQLITE_SOURCE_ID", source_id, lock.get("sourceId", ""), "build/sqlite-source-lock.json")
+    _require_equal("SQLITE_SOURCE_ID", source_id, env_source_id, ENV_EXPECTED_SOURCE_ID)
+    print(f"[ok] SQLITE_SOURCE_ID: {source_id} (pinned={'yes' if lock else 'no'})", flush=True)
+
+    return AmalgamationSource(
+        version=version,
+        sqlite3_c=sqlite3_c,
+        url=entry.url,
+        size=archive.stat().st_size,
+        sha3_256=entry.sha3_256,
+        source_id=source_id,
+        pinned=bool(lock),
+    )
 
 
 def download_amalgamation(version: str, work_dir: Path) -> Path:
-    sqlite3_c, _entry = download_amalgamation_info(version, work_dir)
-    return sqlite3_c
+    return download_amalgamation_info(version, work_dir).sqlite3_c
 
 
 def main() -> int:

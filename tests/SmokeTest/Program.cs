@@ -26,6 +26,19 @@ if (expectedVersion is not null && !string.Equals(actualVersion, expectedVersion
     throw new Exception($"Version mismatch: expected '{expectedVersion}', got '{actualVersion}'.");
 }
 
+// 1b. Check the upstream check-in compiled into the binary (cross-verified against sqlite.org Fossil and the GitHub mirror in CI)
+string actualSourceId;
+using (var cmd = new SQLiteCommand("SELECT sqlite_source_id();", conn))
+{
+    actualSourceId = Convert.ToString(cmd.ExecuteScalar()) ?? string.Empty;
+}
+Console.WriteLine($"SQLite source id: {actualSourceId}");
+string? expectedSourceId = Environment.GetEnvironmentVariable("SQLITE_EXPECTED_SOURCE_ID");
+if (!string.IsNullOrWhiteSpace(expectedSourceId) && !string.Equals(actualSourceId, expectedSourceId!.Trim(), StringComparison.Ordinal))
+{
+    throw new Exception($"Source id mismatch: expected '{expectedSourceId}', got '{actualSourceId}'.");
+}
+
 // 2. Check compile options
 var compileOptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 using (var cmd = new SQLiteCommand("PRAGMA compile_options;", conn))

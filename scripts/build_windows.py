@@ -12,8 +12,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-from build_metadata import render_windows_rc, resolve_build_url, resolve_short_commit
+from build_metadata import (
+    render_windows_rc,
+    resolve_build_url,
+    resolve_short_commit,
+    tool_version,
+    write_buildinfo,
+)
 from sqlite_upstream import (
+    AmalgamationSource,
     download_amalgamation_info,
     get_latest_version,
     load_common_flags,
@@ -154,14 +161,13 @@ def build_one(
     sqlite_version: str,
     package_version: str,
     commit: str,
-    source_url: str,
+    source: AmalgamationSource,
     build_url: str,
-    source_sha3_256: str,
     msvc_flags: list[str],
-    sqlite3_c: Path,
     work_dir: Path,
     output_root: Path,
-) -> Path:
+) -> dict[str, str]:
+    """Build one RID and return the toolchain identity used (for reproducibility build-info)."""
     machine = WINDOWS_TARGETS[rid][0]
     msvc_env, cl_exe, rc_exe = resolve_msvc_env(rid)
 
@@ -178,9 +184,9 @@ def build_one(
             package_version=package_version,
             commit=commit,
             rid=rid,
-            source_url=source_url,
+            source_url=source.url,
             build_url=build_url,
-            source_sha3_256=source_sha3_256,
+            source_sha3_256=source.sha3_256,
         ),
         encoding="utf-8",
     )
@@ -197,12 +203,14 @@ def build_one(
         "/MT",
         "/GL",
         "/Gy",
+        "/Brepro",  # deterministic object output (no timestamps)
         *msvc_flags,
         "/DSQLITE_API=__declspec(dllexport)",
-        str(sqlite3_c.resolve()),
+        str(source.sqlite3_c.resolve()),
         f"/Fo{build_dir / 'sqlite3.obj'}",
         f"/Fe{built_dll}",
         "/link",
+        "/Brepro",  # deterministic PE: content hash replaces TimeDateStamp in headers and debug directory
         "/LTCG",
         f"/MACHINE:{machine}",
         "/OPT:REF",
@@ -221,7 +229,11 @@ def build_one(
     dest_dll = dest_dir / "e_sqlite3.dll"
     shutil.copy2(built_dll, dest_dll)
     print(f"[ok]    {rid} -> {dest_dll} ({dest_dll.stat().st_size:,} bytes)", flush=True)
-    return dest_dll
+    return {
+        "cl": tool_version([cl_exe], msvc_env),
+        "VCToolsVersion": get_env_ci(msvc_env, "VCToolsVersion") or "",
+        "WindowsSDKVersion": (get_env_ci(msvc_env, "WindowsSDKVersion") or "").strip("\\"),
+    }
 
 
 def main() -> int:
@@ -258,24 +270,32 @@ def main() -> int:
         flush=True,
     )
 
-    sqlite3_c, source_entry = download_amalgamation_info(sqlite_version, args.work_dir)
+    sqlite_source = download_amalgamation_info(sqlite_version, args.work_dir)
     common_flags = load_common_flags(repo_root)
     msvc_flags = convert_flags_to_msvc(common_flags)
 
+    toolchain: dict[str, dict[str, str]] = {}
     for rid in selected:
-        build_one(
+        toolchain[rid] = build_one(
             rid=rid,
             sqlite_version=sqlite_version,
             package_version=package_version,
             commit=commit,
-            source_url=source_entry.url,
+            source=sqlite_source,
             build_url=build_url,
-            source_sha3_256=source_entry.sha3_256,
             msvc_flags=msvc_flags,
-            sqlite3_c=sqlite3_c,
             work_dir=args.work_dir,
             output_root=args.output,
         )
+
+    write_buildinfo(
+        args.output,
+        "windows",
+        source=sqlite_source.to_dict(),
+        toolchain={"compiler": "MSVC /MT /GL /LTCG /Brepro", "flags": msvc_flags, "targets": toolchain},
+        build_url=build_url,
+        commit=commit,
+    )
 
     return 0
 

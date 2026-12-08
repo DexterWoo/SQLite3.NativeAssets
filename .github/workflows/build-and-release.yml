@@ -54,22 +54,30 @@ concurrency:
 permissions:
   contents: read
 
+# Supply-chain policy:
+#   * Runner images are pinned (no *-latest) and every action is pinned to a full commit SHA.
+#   * The upstream amalgamation is cross-verified against independent sources before compiling.
+#   * Every platform is built twice on separate fresh runners ("build" / "rebuild"); packing only
+#     proceeds when all binaries are bit-for-bit identical.
 env:
   PACKAGE_ID: SQLite3.NativeAssets
+  BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
   resolve-version:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       sqlite_version: ${{ steps.resolve.outputs.sqlite_version }}
       package_version: ${{ steps.resolve.outputs.package_version }}
       publish_nuget: ${{ steps.resolve.outputs.publish_nuget }}
       create_release: ${{ steps.resolve.outputs.create_release }}
+      source_sha3_256: ${{ steps.source.outputs.source_sha3_256 }}
+      source_id: ${{ steps.source.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -130,40 +138,70 @@ jobs:
           echo "create_release=${release}" >> "$GITHUB_OUTPUT"
           echo "Resolved SQLite=${sqlite_ver}, Package=${pkg_ver}, publish=${publish}, release=${release}"
 
-  build-windows:
-    needs: resolve-version
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
+      - name: Cross-verify upstream source (sqlite.org download page, Fossil, GitHub mirror, lock file)
+        id: source
+        run: |
+          python3 scripts/verify_upstream_source.py \
+            --version "${{ steps.resolve.outputs.sqlite_version }}" \
+            --json-out source-evidence/source.json \
+            --github-output "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-python@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-evidence
+          path: source-evidence/
+          retention-days: 30
+
+  build-windows:
+    name: build-windows (${{ matrix.pass }})
+    needs: resolve-version
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [build, rebuild]
+    env:
+      SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Build Windows x64, x86, and ARM64 e_sqlite3.dll via MSVC (/MT + /GL /LTCG + VERSIONINFO)
+      - name: Build Windows x64, x86, and ARM64 e_sqlite3.dll via MSVC (/MT + /GL /LTCG + /Brepro + VERSIONINFO)
         run: |
           python scripts/build_windows.py `
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" `
             --package-version "${{ needs.resolve-version.outputs.package_version }}" `
             --commit "${{ github.sha }}" `
-            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" `
+            --build-url "${{ env.BUILD_URL }}" `
             --output artifacts
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-windows
-          path: artifacts/runtimes
+          name: ${{ matrix.pass == 'build' && 'native' || 'rebuild' }}-windows
+          path: artifacts/
           retention-days: 7
 
   build-linux:
+    name: build-linux (${{ matrix.pass }})
     needs: resolve-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [build, rebuild]
+    env:
+      SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -189,23 +227,31 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
-            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --build-url "${{ env.BUILD_URL }}" \
             --output artifacts
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-linux
-          path: artifacts/runtimes
+          name: ${{ matrix.pass == 'build' && 'native' || 'rebuild' }}-linux
+          path: artifacts/
           retention-days: 7
 
   build-android:
+    name: build-android (${{ matrix.pass }})
     needs: resolve-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [build, rebuild]
+    env:
+      SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -215,23 +261,31 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
-            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --build-url "${{ env.BUILD_URL }}" \
             --output artifacts
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-android
-          path: artifacts/runtimes
+          name: ${{ matrix.pass == 'build' && 'native' || 'rebuild' }}-android
+          path: artifacts/
           retention-days: 7
 
   build-apple:
+    name: build-apple (${{ matrix.pass }})
     needs: resolve-version
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [build, rebuild]
+    env:
+      SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -241,22 +295,25 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
-            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --build-url "${{ env.BUILD_URL }}" \
             --output artifacts
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-apple
-          path: artifacts/runtimes
+          name: ${{ matrix.pass == 'build' && 'native' || 'rebuild' }}-apple
+          path: artifacts/
           retention-days: 7
 
   build-wasm:
+    name: build-wasm (${{ matrix.tfm }}, ${{ matrix.pass }})
     needs: resolve-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        tfm: [net8.0, net9.0, net10.0, net11.0]
+        pass: [build, rebuild]
         include:
           - tfm: net8.0
             dotnet_version: "8.0.x"
@@ -266,14 +323,17 @@ jobs:
             dotnet_version: "10.0.x"
           - tfm: net11.0
             dotnet_version: "11.0.x"
+    env:
+      SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: ${{ matrix.dotnet_version }}
 
@@ -299,41 +359,73 @@ jobs:
           python3 scripts/build_wasm.py \
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --tfm "${{ matrix.tfm }}" \
+            --commit "${{ github.sha }}" \
+            --build-url "${{ env.BUILD_URL }}" \
             --output artifacts
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-wasm-${{ matrix.tfm }}
-          path: artifacts/runtimes
+          name: ${{ matrix.pass == 'build' && 'native' || 'rebuild' }}-wasm-${{ matrix.tfm }}
+          path: artifacts/
           retention-days: 7
+
+  reproducibility:
+    needs: [build-windows, build-linux, build-android, build-apple, build-wasm]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download primary builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: work/build
+          merge-multiple: true
+
+      - name: Download independent rebuilds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rebuild-*
+          path: work/rebuild
+          merge-multiple: true
+
+      - name: Compare every binary bit-for-bit (build vs. rebuild on separate runners)
+        run: python3 scripts/reproduce.py compare work/build work/rebuild | tee -a "$GITHUB_STEP_SUMMARY"
 
   pack:
     needs:
       - resolve-version
-      - build-windows
-      - build-linux
-      - build-android
-      - build-apple
-      - build-wasm
-    runs-on: ubuntu-latest
+      - reproducibility
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
-      - name: Download all native artifacts
-        uses: actions/download-artifact@v8
+      - name: Download all native artifacts and build info
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: native-*
-          path: artifacts/runtimes
+          path: artifacts
           merge-multiple: true
+
+      - name: Download upstream source evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
 
       - name: Pack NuGet package
         run: |
@@ -342,6 +434,9 @@ jobs:
             --sqlite-version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
+            --build-url "${{ env.BUILD_URL }}" \
+            --source-evidence source-evidence/source.json \
+            --reproducible \
             --artifacts artifacts \
             --output dist \
             --require-all
@@ -351,7 +446,7 @@ jobs:
           unzip -l "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
           cat dist/SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nuget-package
           path: dist/
@@ -363,16 +458,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm, ubuntu-latest, macos-15]
+        os: [windows-2025-vs2026, windows-11-arm, ubuntu-26.04, macos-15]
     runs-on: ${{ matrix.os }}
+    env:
+      # SmokeTest asserts sqlite_source_id() reported by the loaded native library equals the cross-verified check-in.
+      SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -380,7 +478,7 @@ jobs:
             11.0.x
 
       - name: Download NuGet package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nuget-package
           path: dist
@@ -474,7 +572,7 @@ jobs:
           }
 
       - name: Install Linux NativeAOT prerequisites
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang zlib1g-dev
@@ -527,7 +625,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "NativeAOT binary execution failed" }
 
       - name: Verify Windows .NET Framework layouts, MsDataSqlite net48, and RID filtering
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-2025-vs2026'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -641,7 +739,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "net8.0 -r win-x64 SmokeTest failed" }
 
       - name: Audit all packaged binaries, ABIs, exports, and 16KB Android alignment (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         run: |
           set -euo pipefail
           nupkg="dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
@@ -649,7 +747,7 @@ jobs:
           python3 scripts/verify_package_binaries.py --nupkg "$nupkg" --mode linux
 
       - name: Verify Linux musl execution inside Alpine Docker container
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         run: |
           set -euo pipefail
           pkg_id="${{ env.PACKAGE_ID }}"
@@ -699,7 +797,7 @@ jobs:
 
   verify-wasm:
     needs: [resolve-version, pack]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -714,9 +812,9 @@ jobs:
           - tfm: net11.0
             dotnet_version: "11.0.x"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: ${{ matrix.dotnet_version }}
 
@@ -738,7 +836,7 @@ jobs:
           dotnet workload install wasm-tools
 
       - name: Download NuGet package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nuget-package
           path: dist
@@ -786,29 +884,38 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       (needs.resolve-version.outputs.publish_nuget == 'true' || needs.resolve-version.outputs.create_release == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
       - name: Download NuGet package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nuget-package
           path: dist
 
-      - name: Generate GitHub Build Provenance Attestation
-        uses: actions/attest-build-provenance@v4
+      - name: Extract packaged native binaries for per-file attestation
+        run: |
+          set -euo pipefail
+          unzip -q "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg" 'runtimes/*' -d attest
+          find attest/runtimes -type f | sort
+
+      - name: Generate GitHub Build Provenance Attestation (package, manifest, and every native binary)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.nupkg
+          subject-path: |
+            dist/*.nupkg
+            dist/manifest.json
+            attest/runtimes/**/*
 
       - name: Detect NuGet publishing method
         id: cfg
@@ -825,7 +932,7 @@ jobs:
       - name: Authenticate to NuGet.org via OIDC Trusted Publishing
         id: nuget-login
         if: needs.resolve-version.outputs.publish_nuget == 'true' && steps.cfg.outputs.enable_oidc == 'true'
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_USER || secrets.NUGET_USER }}
 
@@ -847,16 +954,24 @@ jobs:
 
       - name: Create GitHub Release
         if: needs.resolve-version.outputs.create_release == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ needs.resolve-version.outputs.package_version }}
           name: SQLite3.NativeAssets ${{ needs.resolve-version.outputs.package_version }}
           body: |
-            Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**.
+            Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**, compiled from the official `sqlite.org` amalgamation with one aligned set of compile options.
 
-            - **Windows (x64, x86, ARM64)**: compiled from the official SHA3-256-verified `sqlite.org` amalgamation via MSVC `/MT /GL /LTCG` (`KERNEL32.dll` only) with embedded `VS_VERSION_INFO` resources
-            - **Linux (glibc & musl)**, **macOS**, **MacCatalyst**, **Android**, **iOS**, **browser-wasm**: compiled from the official `sqlite.org` amalgamation with aligned compile options and native version/provenance metadata
-            - Includes GitHub Build Provenance Attestation (`gh attestation verify`)
+            **Verifiable build**
+            - Upstream source cross-verified before compiling: archive SHA3-256 `${{ needs.resolve-version.outputs.source_sha3_256 }}`; check-in `${{ needs.resolve-version.outputs.source_id }}` confirmed by the sqlite.org download page, sqlite.org Fossil, the github.com/sqlite/sqlite mirror, and the committed lock file
+            - Bit-for-bit reproducible: every binary was built twice on separate fresh runners and compared before packing
+            - SLSA provenance attestation for the `.nupkg`, `manifest.json`, and every native binary (Sigstore transparency log)
+            - `manifest.json` records per-file SHA-256, source evidence, toolchain versions, and runner images; build run: ${{ env.BUILD_URL }}
+
+            Verify this release yourself:
+            ```
+            python scripts/verify_release.py --version ${{ needs.resolve-version.outputs.package_version }}
+            gh attestation verify <file> --repo ${{ github.repository }}
+            ```
           files: |
             dist/*.nupkg
             dist/SHA256SUMS.txt

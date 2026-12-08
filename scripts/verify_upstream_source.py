@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Cross-verify an upstream SQLite amalgamation against independent sources before it is compiled.
+
+Sources that must agree:
+  1. sqlite.org download page   -> archive URL, size, SHA3-256
+  2. The archive itself         -> SQLITE_VERSION / SQLITE_SOURCE_ID (Fossil check-in hash)
+  3. sqlite.org Fossil repo     -> check-in tagged ``version-X.Y.Z`` (public RSS feed)
+  4. github.com/sqlite/sqlite   -> ``manifest.uuid`` at tag ``version-X.Y.Z`` (official Git mirror)
+  5. build/sqlite-source-lock.json (committed, reviewed pin), when the version is pinned
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tempfile
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlite_upstream import (
+    SOURCE_LOCK_FILE,
+    checkin_from_source_id,
+    download_amalgamation_info,
+    get_latest_version,
+    http_get_bytes,
+    load_source_lock,
+)
+
+FOSSIL_RSS_URL = "https://sqlite.org/src/timeline.rss?tag={tag}&n=1"
+GITHUB_MIRROR_URL = "https://raw.githubusercontent.com/sqlite/sqlite/{tag}/manifest.uuid"
+_HEX64 = re.compile(r"\b([0-9a-f]{64})\b")
+
+
+def fossil_checkin(version: str) -> str:
+    tag = f"version-{version}"
+    xml_text = http_get_bytes(FOSSIL_RSS_URL.format(tag=urllib.parse.quote(tag))).decode("utf-8", "replace")
+    for item in ET.fromstring(xml_text).iter("item"):
+        title = item.findtext("title", default="")
+        if tag not in title:
+            continue
+        match = _HEX64.search(item.findtext("guid", default="") or item.findtext("link", default=""))
+        if match:
+            return match.group(1)
+    raise RuntimeError(f"Fossil timeline has no check-in tagged '{tag}'")
+
+
+def github_mirror_checkin(version: str) -> str:
+    text = http_get_bytes(GITHUB_MIRROR_URL.format(tag=f"version-{version}")).decode("utf-8", "replace").strip()
+    match = _HEX64.fullmatch(text)
+    if not match:
+        raise RuntimeError(f"Unexpected manifest.uuid content from GitHub mirror: '{text[:80]}'")
+    return match.group(1)
+
+
+def cross_verify(version: str, work_dir: Path) -> dict:
+    """Run every independent check and return a JSON-serializable evidence record (raises on disagreement)."""
+    source = download_amalgamation_info(version, work_dir)
+    checkin = checkin_from_source_id(source.source_id)
+    fossil = fossil_checkin(version)
+    mirror = github_mirror_checkin(version)
+
+    checks = {
+        "sqlite.org download page (SHA3-256)": source.sha3_256,
+        "amalgamation SQLITE_SOURCE_ID check-in": checkin,
+        "sqlite.org Fossil tag check-in": fossil,
+        "github.com/sqlite/sqlite manifest.uuid": mirror,
+    }
+    mismatches = [name for name, value in (("Fossil", fossil), ("GitHub mirror", mirror)) if value != checkin]
+    if mismatches:
+        raise RuntimeError(
+            f"Upstream check-in disagreement for SQLite {version}: amalgamation={checkin}, "
+            f"fossil={fossil}, github-mirror={mirror}"
+        )
+
+    return {
+        **source.to_dict(),
+        "verifiedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "evidence": {
+            "downloadPage": "https://sqlite.org/download.html",
+            "fossil": FOSSIL_RSS_URL.format(tag=f"version-{version}"),
+            "githubMirror": GITHUB_MIRROR_URL.format(tag=f"version-{version}"),
+            "lockFile": "build/sqlite-source-lock.json" if source.pinned else "",
+        },
+        "checks": checks,
+    }
+
+
+def update_lock(record: dict, path: Path = SOURCE_LOCK_FILE) -> None:
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"versions": {}}
+    data.setdefault("versions", {})[record["version"]] = {
+        "url": record["url"],
+        "size": record["size"],
+        "sha3_256": record["sha3_256"],
+        "sourceId": record["sourceId"],
+    }
+    data["versions"] = dict(
+        sorted(data["versions"].items(), key=lambda kv: tuple(int(x) for x in kv[0].split(".")), reverse=True)
+    )
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Cross-verify an upstream SQLite amalgamation against independent sources.")
+    parser.add_argument("--version", default="", help="SQLite version (default: latest from sqlite.org)")
+    parser.add_argument("--work-dir", type=Path, default=None, help="Download directory (default: temporary)")
+    parser.add_argument("--json-out", type=Path, default=None, help="Write the evidence record to this JSON file")
+    parser.add_argument("--github-output", type=Path, default=None, help="Append source_* outputs for GitHub Actions")
+    parser.add_argument("--update-lock", action="store_true", help="Pin the verified result in build/sqlite-source-lock.json")
+    parser.add_argument("--require-pinned", action="store_true", help="Fail if the version is not in the lock file")
+    args = parser.parse_args()
+
+    version = args.version or get_latest_version()
+    if args.require_pinned and version not in load_source_lock():
+        raise RuntimeError(f"SQLite {version} is not pinned in {SOURCE_LOCK_FILE}")
+
+    with tempfile.TemporaryDirectory(prefix="sqlite_xverify_") as tmp:
+        record = cross_verify(version, args.work_dir or Path(tmp))
+
+    for name, value in record["checks"].items():
+        print(f"[ok] {name:<42} {value}")
+    print(f"[ok] Lock file pin: {'matched' if record['pinned'] else 'not pinned (live multi-source verification only)'}")
+
+    if args.update_lock:
+        update_lock(record)
+        print(f"[ok] Pinned SQLite {version} in {SOURCE_LOCK_FILE}")
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    if args.github_output:
+        with args.github_output.open("a", encoding="utf-8") as f:
+            f.write(f"source_url={record['url']}\n")
+            f.write(f"source_sha3_256={record['sha3_256']}\n")
+            f.write(f"source_id={record['sourceId']}\n")
+            f.write(f"source_checkin={record['checkin']}\n")
+            f.write(f"source_pinned={'true' if record['pinned'] else 'false'}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

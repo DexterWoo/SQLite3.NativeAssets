@@ -227,16 +227,30 @@ def extract_pe_version_resource(dll_path: Path) -> bytes:
     return data[payload_off : payload_off + data_size]
 
 
-def verify_pe_version_info(dll_path: Path) -> str:
+def verify_pe_version_info(dll_path: Path) -> tuple[str, str]:
     raw = extract_pe_version_resource(dll_path)
     text = raw.decode("utf-16le", errors="ignore")
-    for required_token in ("VS_VERSION_INFO", "SQLite", "SQLite3.NativeAssets"):
+    for required_token in (
+        "VS_VERSION_INFO",
+        "SQLite",
+        "SQLite3.NativeAssets",
+        "native library built from https://sqlite.org/",
+    ):
         if required_token not in text:
             raise RuntimeError(f"{dll_path}: RT_VERSION resource missing expected token '{required_token}'")
-    match = re.search(r"FileVersion\x00+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", text)
-    if not match:
+    ver_match = re.search(r"FileVersion\x00+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", text)
+    if not ver_match:
         raise RuntimeError(f"{dll_path}: RT_VERSION resource missing FileVersion string")
-    return match.group(1)
+    desc_match = re.search(r"FileDescription\x00+([^\x00]+)", text)
+    if not desc_match:
+        raise RuntimeError(f"{dll_path}: RT_VERSION resource missing FileDescription string")
+    file_desc = desc_match.group(1)
+    if not re.match(
+        r"^SQLite [0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)? native library built from https://sqlite\.org/\S+ via https://\S+$",
+        file_desc,
+    ):
+        raise RuntimeError(f"{dll_path}: unexpected FileDescription '{file_desc}'")
+    return ver_match.group(1), file_desc
 
 
 def verify_elf_header(so_path: Path, expected: tuple[int, int | None, int]) -> None:
@@ -285,8 +299,11 @@ def verify_portable(runtimes_dir: Path, check_all: bool) -> None:
                 f"{dll}: unexpected PE DLL imports {disallowed} "
                 "(must be /MT static CRT with only KERNEL32.dll)"
             )
-        file_ver = verify_pe_version_info(dll)
-        print(f"[ok] PE {rid}: machine=0x{machine:04X}, {len(exports)} exports, imports={imports}, FileVersion={file_ver}")
+        file_ver, file_desc = verify_pe_version_info(dll)
+        print(
+            f"[ok] PE {rid}: machine=0x{machine:04X}, {len(exports)} exports, "
+            f"imports={imports}, FileVersion={file_ver}, FileDescription={file_desc}"
+        )
 
     for rid, elf_spec in ELF_TARGETS.items():
         so = runtimes_dir / rid / "native" / "libe_sqlite3.so"
@@ -327,8 +344,8 @@ def verify_linux(runtimes_dir: Path) -> None:
             raise RuntimeError(f"{so}: missing defined dynamic exports {missing_syms}")
 
         comment = run_text(["readelf", "-p", ".comment", str(so)])
-        if "SQLite3.NativeAssets" not in comment:
-            raise RuntimeError(f"{so}: missing SQLite3.NativeAssets provenance in ELF .comment section")
+        if "SQLite3.NativeAssets" not in comment or "native library built from https://sqlite.org/" not in comment:
+            raise RuntimeError(f"{so}: missing expected provenance fingerprint in ELF .comment section")
 
         ver_info = run_text(["readelf", "--version-info", str(so)])
         glibc_vers = [
@@ -361,8 +378,8 @@ def verify_linux(runtimes_dir: Path) -> None:
 
         phdrs = run_text(["readelf", "-lW", str(so)])
         comment = run_text(["readelf", "-p", ".comment", str(so)])
-        if "SQLite3.NativeAssets" not in comment:
-            raise RuntimeError(f"{so}: missing SQLite3.NativeAssets provenance in ELF .comment section")
+        if "SQLite3.NativeAssets" not in comment or "native library built from https://sqlite.org/" not in comment:
+            raise RuntimeError(f"{so}: missing expected provenance fingerprint in ELF .comment section")
         load_lines = [line.strip() for line in phdrs.splitlines() if line.strip().startswith("LOAD")]
         if not load_lines:
             raise RuntimeError(f"{so}: no PT_LOAD segments found")
@@ -420,6 +437,8 @@ def verify_macos(runtimes_dir: Path) -> None:
         missing_syms = [s for s in REQUIRED_EXPORTS if not re.search(rf"\b_{re.escape(s)}\b", nm_out)]
         if missing_syms:
             raise RuntimeError(f"{dylib}: missing defined symbols {missing_syms}")
+        if b"native library built from https://sqlite.org/" not in dylib.read_bytes():
+            raise RuntimeError(f"{dylib}: missing expected provenance fingerprint in Mach-O binary")
         print(f"[ok] Apple dylib {rid}: arch={arch}, platform={expected_platform}, install_name ok")
 
     for rid, (arch, expected_platform) in APPLE_STATIC_PLATFORMS.items():
@@ -437,6 +456,8 @@ def verify_macos(runtimes_dir: Path) -> None:
             raise RuntimeError(f"{archive}: missing defined symbols {missing_syms}")
         if re.search(r"\b_sqlite3_load_extension\b", nm_out):
             raise RuntimeError(f"{archive}: unexpectedly defines _sqlite3_load_extension")
+        if b"native library built from https://sqlite.org/" not in archive.read_bytes():
+            raise RuntimeError(f"{archive}: missing expected provenance fingerprint in static archive")
         print(f"[ok] Apple static {rid}: arch={arch}, platform={expected_platform}, SQLITE_OMIT_LOAD_EXTENSION=1")
 
 

@@ -10,9 +10,14 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from build_metadata import parse_version_quad, resolve_short_commit, write_apple_provenance_c
+from build_metadata import (
+    parse_version_quad,
+    resolve_build_url,
+    resolve_short_commit,
+    write_apple_provenance_c,
+)
 from sqlite_upstream import (
-    download_amalgamation,
+    download_amalgamation_info,
     get_latest_version,
     load_common_flags,
 )
@@ -49,6 +54,9 @@ def build_dylib(
     sqlite_version: str,
     package_version: str,
     commit: str,
+    source_url: str,
+    build_url: str,
+    source_sha3_256: str,
     work_dir: Path,
     output_root: Path,
 ) -> tuple[str, Path, int]:
@@ -66,6 +74,9 @@ def build_dylib(
         package_version=package_version,
         commit=commit,
         rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
     )
 
     cmd = [
@@ -104,6 +115,9 @@ def build_static_a(
     sqlite_version: str,
     package_version: str,
     commit: str,
+    source_url: str,
+    build_url: str,
+    source_sha3_256: str,
     work_dir: Path,
     output_root: Path,
 ) -> tuple[str, Path, int]:
@@ -124,6 +138,9 @@ def build_static_a(
         package_version=package_version,
         commit=commit,
         rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
     )
 
     cmd = [
@@ -164,6 +181,7 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL for embedded provenance comment")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 2, 4)), help="Parallel build jobs")
@@ -173,7 +191,8 @@ def main() -> int:
     version = args.version or get_latest_version()
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
-    sqlite3_c = download_amalgamation(version, args.work_dir)
+    build_url = resolve_build_url(args.build_url)
+    sqlite3_c, source_entry = download_amalgamation_info(version, args.work_dir)
     common_flags = load_common_flags(repo_root)
 
     macosx_sdk = xcrun_sdk_path("macosx")
@@ -184,17 +203,18 @@ def main() -> int:
         f"{macosx_sdk}/System/iOSSupport/System/Library/Frameworks",
     ]
 
+    meta_args = (version, package_version, commit, source_entry.url, build_url, source_entry.sha3_256, args.work_dir, args.output)
     tasks = [
         # macOS
-        (build_dylib, ("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
-        (build_dylib, ("osx-x64", "macosx", ["-arch", "x86_64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
+        (build_dylib, ("osx-arm64", "macosx", ["-arch", "arm64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, *meta_args)),
+        (build_dylib, ("osx-x64", "macosx", ["-arch", "x86_64", "-mmacosx-version-min=11.0"], common_flags, sqlite3_c, *meta_args)),
         # MacCatalyst
-        (build_dylib, ("maccatalyst-arm64", "macosx", ["-target", "arm64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
-        (build_dylib, ("maccatalyst-x64", "macosx", ["-target", "x86_64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
+        (build_dylib, ("maccatalyst-arm64", "macosx", ["-target", "arm64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, *meta_args)),
+        (build_dylib, ("maccatalyst-x64", "macosx", ["-target", "x86_64-apple-ios14.2-macabi", *catalyst_common], common_flags, sqlite3_c, *meta_args)),
         # iOS & iOS Simulator (static archives for NativeAOT / Mono AOT linking)
-        (build_static_a, ("ios-arm64", "iphoneos", ["-arch", "arm64", "-miphoneos-version-min=12.0"], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
-        (build_static_a, ("iossimulator-arm64", "iphonesimulator", ["-arch", "arm64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
-        (build_static_a, ("iossimulator-x64", "iphonesimulator", ["-arch", "x86_64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, version, package_version, commit, args.work_dir, args.output)),
+        (build_static_a, ("ios-arm64", "iphoneos", ["-arch", "arm64", "-miphoneos-version-min=12.0"], common_flags, sqlite3_c, *meta_args)),
+        (build_static_a, ("iossimulator-arm64", "iphonesimulator", ["-arch", "arm64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, *meta_args)),
+        (build_static_a, ("iossimulator-x64", "iphonesimulator", ["-arch", "x86_64", "-mios-simulator-version-min=12.0"], common_flags, sqlite3_c, *meta_args)),
     ]
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:

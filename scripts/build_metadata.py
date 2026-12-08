@@ -10,10 +10,6 @@ from pathlib import Path
 
 PACKAGE_ID = "SQLite3.NativeAssets"
 REPO_URL = "https://github.com/DexterWoo/SQLite3.NativeAssets"
-SQLITE_DESCRIPTION = (
-    "SQLite is a software library that implements a self-contained, "
-    "serverless, zero-configuration, transactional SQL database engine."
-)
 SQLITE_COPYRIGHT = "Public Domain (https://sqlite.org/copyright.html)"
 
 
@@ -44,6 +40,19 @@ def resolve_short_commit(cli_commit: str, repo_root: Path) -> str:
     return ""
 
 
+def resolve_build_url(cli_build_url: str = "") -> str:
+    """Resolve the GitHub Actions run URL (or repository URL for local builds)."""
+    candidate = cli_build_url.strip()
+    if candidate:
+        return candidate
+    server = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip().strip("/")
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if server and repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return REPO_URL
+
+
 def _rc_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '""')
 
@@ -52,20 +61,55 @@ def _c_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def format_build_description(
+    sqlite_version: str = "",
+    source_url: str = "",
+    build_url: str = "",
+) -> str:
+    """Format the traceable build description carrying exact source and CI run URLs."""
+    ver = sqlite_version.strip()
+    lead = f"SQLite {ver} native library" if ver else "SQLite native library"
+    src = source_url.strip() or "https://sqlite.org/download.html"
+    bld = resolve_build_url(build_url)
+    return f"{lead} built from {src} via {bld}"
+
+
+def _format_provenance_details(
+    sqlite_version: str,
+    package_version: str = "",
+    commit: str = "",
+    rid: str = "",
+    source_sha3_256: str = "",
+) -> list[str]:
+    pkg_ver = package_version.strip() or sqlite_version.strip()
+    details: list[str] = [f"{PACKAGE_ID} {pkg_ver}"]
+    if rid:
+        details.append(rid)
+    if commit:
+        details.append(f"commit {commit}")
+    if source_sha3_256.strip():
+        details.append(f"sha3-256:{source_sha3_256.strip().lower()}")
+    return details
+
+
 def format_provenance_comment(
     sqlite_version: str,
     package_version: str = "",
     commit: str = "",
     rid: str = "",
+    source_url: str = "",
+    build_url: str = "",
+    source_sha3_256: str = "",
 ) -> str:
-    pkg_ver = package_version.strip() or sqlite_version.strip()
-    details: list[str] = [f"SQLite {sqlite_version.strip()}"]
-    if rid:
-        details.append(rid)
-    if commit:
-        details.append(f"commit {commit}")
-    details.append(REPO_URL)
-    return f"Built via {PACKAGE_ID} {pkg_ver} CI pipeline ({', '.join(details)})"
+    desc = format_build_description(sqlite_version, source_url, build_url)
+    details = _format_provenance_details(
+        sqlite_version=sqlite_version,
+        package_version=package_version,
+        commit=commit,
+        rid=rid,
+        source_sha3_256=source_sha3_256,
+    )
+    return f"{desc} ({', '.join(details)})"
 
 
 def render_windows_rc(
@@ -73,12 +117,24 @@ def render_windows_rc(
     package_version: str = "",
     commit: str = "",
     rid: str = "",
+    source_url: str = "",
+    build_url: str = "",
+    source_sha3_256: str = "",
 ) -> str:
     """Render a Windows VS_VERSION_INFO .rc resource script for e_sqlite3.dll."""
     pkg_ver = package_version.strip() or sqlite_version.strip()
     major, minor, patch, rev = parse_version_quad(pkg_ver)
     file_ver_str = f"{major}.{minor}.{patch}.{rev}"
-    comment = format_provenance_comment(sqlite_version, pkg_ver, commit, rid)
+    description = format_build_description(sqlite_version, source_url, build_url)
+    details = _format_provenance_details(
+        sqlite_version=sqlite_version,
+        package_version=pkg_ver,
+        commit=commit,
+        rid=rid,
+        source_sha3_256=source_sha3_256,
+    )
+    # Keep each RC string literal concise (<255 chars for rc.exe) while preserving full source fingerprint.
+    comment = " | ".join(details)
 
     return "\r\n".join(
         [
@@ -100,7 +156,7 @@ def render_windows_rc(
             '        BLOCK "040904b0"',
             "        BEGIN",
             f'            VALUE "CompanyName", "{_rc_escape(PACKAGE_ID)}"',
-            f'            VALUE "FileDescription", "{_rc_escape(SQLITE_DESCRIPTION)}"',
+            f'            VALUE "FileDescription", "{_rc_escape(description)}"',
             f'            VALUE "FileVersion", "{_rc_escape(file_ver_str)}"',
             '            VALUE "InternalName", "e_sqlite3.dll"',
             f'            VALUE "LegalCopyright", "{_rc_escape(SQLITE_COPYRIGHT)}"',
@@ -126,9 +182,20 @@ def write_elf_provenance_c(
     package_version: str = "",
     commit: str = "",
     rid: str = "",
+    source_url: str = "",
+    build_url: str = "",
+    source_sha3_256: str = "",
 ) -> Path:
     """Write a companion C unit emitting standard ELF .comment provenance via assembler .ident."""
-    comment = format_provenance_comment(sqlite_version, package_version, commit, rid)
+    comment = format_provenance_comment(
+        sqlite_version=sqlite_version,
+        package_version=package_version,
+        commit=commit,
+        rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
+    )
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Use assembler .ident directly so ELF .comment is emitted even when toolchains (e.g. zig cc) pass -fno-ident.
     dest.write_text(f'__asm__(".ident \\"{_c_escape(comment)}\\"");\n', encoding="utf-8")
@@ -141,9 +208,20 @@ def write_apple_provenance_c(
     package_version: str = "",
     commit: str = "",
     rid: str = "",
+    source_url: str = "",
+    build_url: str = "",
+    source_sha3_256: str = "",
 ) -> Path:
     """Write a companion C unit embedding non-exported Mach-O provenance metadata."""
-    comment = format_provenance_comment(sqlite_version, package_version, commit, rid)
+    comment = format_provenance_comment(
+        sqlite_version=sqlite_version,
+        package_version=package_version,
+        commit=commit,
+        rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
+    )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(
         'static const char sqlite3_nativeassets_provenance[] '

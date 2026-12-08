@@ -11,9 +11,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from build_metadata import resolve_short_commit, write_elf_provenance_c
+from build_metadata import resolve_build_url, resolve_short_commit, write_elf_provenance_c
 from sqlite_upstream import (
-    download_amalgamation,
+    download_amalgamation_info,
     get_latest_version,
     load_common_flags,
 )
@@ -51,6 +51,9 @@ def build_one(
     sqlite_version: str,
     package_version: str,
     commit: str,
+    source_url: str,
+    build_url: str,
+    source_sha3_256: str,
     output_root: Path,
     work_dir: Path,
 ) -> tuple[str, Path, int]:
@@ -64,6 +67,9 @@ def build_one(
         package_version=package_version,
         commit=commit,
         rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
     )
 
     env = os.environ.copy()
@@ -97,6 +103,7 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL for embedded provenance comment")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument(
@@ -115,7 +122,8 @@ def main() -> int:
     version = args.version or get_latest_version()
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
-    sqlite3_c = download_amalgamation(version, args.work_dir)
+    build_url = resolve_build_url(args.build_url)
+    sqlite3_c, source_entry = download_amalgamation_info(version, args.work_dir)
     common_flags = load_common_flags(repo_root)
 
     selected = (
@@ -140,6 +148,9 @@ def main() -> int:
                 version,
                 package_version,
                 commit,
+                source_entry.url,
+                build_url,
+                source_entry.sha3_256,
                 args.output,
                 args.work_dir,
             )

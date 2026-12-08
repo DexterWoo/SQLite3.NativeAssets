@@ -241,7 +241,7 @@ def load_common_flags(repo_root: Path) -> list[str]:
     return flags
 
 
-def download_amalgamation(version: str, work_dir: Path) -> Path:
+def download_amalgamation_info(version: str, work_dir: Path) -> tuple[Path, ProductEntry]:
     products = fetch_download_products()
     entry = find_product("sqlite-amalgamation", version, ".zip", products=products)
     archive = download_and_verify(entry, work_dir / "downloads")
@@ -253,7 +253,12 @@ def download_amalgamation(version: str, work_dir: Path) -> Path:
         matches = list((work_dir / "src").rglob("sqlite3.c"))
         if not matches:
             raise RuntimeError(f"sqlite3.c not found after extracting {archive}")
-        return matches[0]
+        return matches[0], entry
+    return sqlite3_c, entry
+
+
+def download_amalgamation(version: str, work_dir: Path) -> Path:
+    sqlite3_c, _entry = download_amalgamation_info(version, work_dir)
     return sqlite3_c
 
 

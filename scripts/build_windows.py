@@ -12,9 +12,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from build_metadata import render_windows_rc, resolve_short_commit
+from build_metadata import render_windows_rc, resolve_build_url, resolve_short_commit
 from sqlite_upstream import (
-    download_amalgamation,
+    download_amalgamation_info,
     get_latest_version,
     load_common_flags,
 )
@@ -154,6 +154,9 @@ def build_one(
     sqlite_version: str,
     package_version: str,
     commit: str,
+    source_url: str,
+    build_url: str,
+    source_sha3_256: str,
     msvc_flags: list[str],
     sqlite3_c: Path,
     work_dir: Path,
@@ -170,7 +173,15 @@ def build_one(
     rc_file = build_dir / "e_sqlite3.rc"
     res_file = build_dir / "e_sqlite3.res"
     rc_file.write_text(
-        render_windows_rc(sqlite_version, package_version, commit, rid),
+        render_windows_rc(
+            sqlite_version=sqlite_version,
+            package_version=package_version,
+            commit=commit,
+            rid=rid,
+            source_url=source_url,
+            build_url=build_url,
+            source_sha3_256=source_sha3_256,
+        ),
         encoding="utf-8",
     )
 
@@ -220,6 +231,7 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest from sqlite.org)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL for embedded FileDescription provenance")
     parser.add_argument(
         "--rids",
         default="win-x64,win-x86,win-arm64",
@@ -233,6 +245,7 @@ def main() -> int:
     sqlite_version = args.version or get_latest_version()
     package_version = args.package_version or sqlite_version
     commit = resolve_short_commit(args.commit, repo_root)
+    build_url = resolve_build_url(args.build_url)
 
     selected = [r.strip() for r in args.rids.split(",") if r.strip()]
     for rid in selected:
@@ -245,7 +258,7 @@ def main() -> int:
         flush=True,
     )
 
-    sqlite3_c = download_amalgamation(sqlite_version, args.work_dir)
+    sqlite3_c, source_entry = download_amalgamation_info(sqlite_version, args.work_dir)
     common_flags = load_common_flags(repo_root)
     msvc_flags = convert_flags_to_msvc(common_flags)
 
@@ -255,6 +268,9 @@ def main() -> int:
             sqlite_version=sqlite_version,
             package_version=package_version,
             commit=commit,
+            source_url=source_entry.url,
+            build_url=build_url,
+            source_sha3_256=source_entry.sha3_256,
             msvc_flags=msvc_flags,
             sqlite3_c=sqlite3_c,
             work_dir=args.work_dir,

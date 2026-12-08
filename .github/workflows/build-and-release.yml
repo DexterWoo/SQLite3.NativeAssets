@@ -147,6 +147,7 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" `
             --package-version "${{ needs.resolve-version.outputs.package_version }}" `
             --commit "${{ github.sha }}" `
+            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" `
             --output artifacts
 
       - uses: actions/upload-artifact@v7
@@ -166,9 +167,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: "0.14.1"
+      - name: Install Zig 0.14.1
+        env:
+          ZIG_VERSION: "0.14.1"
+          ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+            -o "$archive"
+          echo "${ZIG_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xf "$archive" -C "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig-x86_64-linux-${ZIG_VERSION}/zig" version
 
       - name: Cross-compile Linux glibc and musl shared libraries
         run: |
@@ -176,6 +189,7 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
+            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@v7
@@ -201,6 +215,7 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
+            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@v7
@@ -226,6 +241,7 @@ jobs:
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
+            --build-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@v7
@@ -838,9 +854,8 @@ jobs:
           body: |
             Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**.
 
-            - **Windows (x64, x86)**: official `sqlite.org` prebuilt DLLs (SHA3-256 verified)
-            - **Windows (ARM64)**: compiled from the official `sqlite.org` amalgamation via MSVC `/MT` static CRT (`KERNEL32.dll` only) for full `SESSION` / `PREUPDATE_HOOK` / `RBU` parity (monitored for upstream prebuilt parity)
-            - **Linux (glibc & musl)**, **macOS**, **MacCatalyst**, **Android**, **iOS**, **browser-wasm**: compiled from the official `sqlite.org` amalgamation with aligned compile options
+            - **Windows (x64, x86, ARM64)**: compiled from the official SHA3-256-verified `sqlite.org` amalgamation via MSVC `/MT /GL /LTCG` (`KERNEL32.dll` only) with embedded `VS_VERSION_INFO` resources
+            - **Linux (glibc & musl)**, **macOS**, **MacCatalyst**, **Android**, **iOS**, **browser-wasm**: compiled from the official `sqlite.org` amalgamation with aligned compile options and native version/provenance metadata
             - Includes GitHub Build Provenance Attestation (`gh attestation verify`)
           files: |
             dist/*.nupkg

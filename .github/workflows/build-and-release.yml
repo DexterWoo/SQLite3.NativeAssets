@@ -1047,27 +1047,68 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
+      - name: Prepare GitHub Release notes
+        if: needs.resolve-version.outputs.create_release == 'true'
+        env:
+          PKG_VER: ${{ needs.resolve-version.outputs.package_version }}
+          SQLITE_VER: ${{ needs.resolve-version.outputs.sqlite_version }}
+          SRC_ARCHIVE: ${{ needs.resolve-version.outputs.source_archive_name }}
+          SRC_SHA3: ${{ needs.resolve-version.outputs.source_sha3_256 }}
+          SRC_SHA256: ${{ needs.resolve-version.outputs.source_sha256 }}
+          SRC_ID: ${{ needs.resolve-version.outputs.source_id }}
+          SRC_PINNED: ${{ needs.resolve-version.outputs.source_pinned }}
+        run: |
+          set -euo pipefail
+          tag_name="v${PKG_VER}"
+          git fetch --force --tags origin
+
+          tag_notes=""
+          if git rev-parse --verify -q "refs/tags/${tag_name}" >/dev/null \
+            && [[ "$(git cat-file -t "refs/tags/${tag_name}")" == "tag" ]]; then
+            tag_notes="$(
+              git for-each-ref --format='%(contents)' "refs/tags/${tag_name}" \
+                | sed '/^-----BEGIN PGP SIGNATURE-----$/,$d' \
+                | awk 'NR==1{buf=""} {lines[NR]=$0} END{
+                    s=1; while(s<=NR && lines[s]=="") s++;
+                    e=NR; while(e>=s && lines[e]=="") e--;
+                    for(i=s;i<=e;i++) print lines[i]
+                  }'
+            )"
+          fi
+
+          pinned_note=""
+          if [[ "$SRC_PINNED" == "true" ]]; then
+            pinned_note=" (plus committed \`build/sqlite-source-lock.json\`)"
+          fi
+
+          {
+            echo "Cross-platform native SQLite binaries (\`e_sqlite3\`) for **SQLite ${SQLITE_VER}**, compiled from the official \`sqlite.org\` amalgamation with one aligned set of compile options."
+            echo
+            if [[ -n "$tag_notes" ]]; then
+              printf '%s\n\n' "$tag_notes"
+            fi
+            cat <<EOF
+          ### Verifiable Build & Self-Contained Source Archive
+          - **Archived source**: \`${SRC_ARCHIVE}\` (SHA3-256 \`${SRC_SHA3}\`, SHA-256 \`${SRC_SHA256}\`)
+          - **Upstream check-in**: \`${SRC_ID}\` cross-verified across \`sqlite.org\`, \`sqlite.org\` Fossil, and \`github.com/sqlite/sqlite\`${pinned_note}
+          - **Bit-for-bit reproducible**: all 32 binaries compiled twice on separate fresh runners and matched before packing
+          - **SLSA v1 provenance**: Sigstore Rekor attestations cover the \`.nupkg\`, \`manifest.json\`, \`${SRC_ARCHIVE}\`, and all 32 native binaries ([CI run](${BUILD_URL}))
+
+          \`\`\`bash
+          python scripts/verify_release.py --version ${PKG_VER} --all-files
+          gh attestation verify <file> --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
+          } > release-notes.md
+
       - name: Create GitHub Release (with attested SQLite amalgamation source archive)
         if: needs.resolve-version.outputs.create_release == 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ needs.resolve-version.outputs.package_version }}
           name: SQLite3.NativeAssets ${{ needs.resolve-version.outputs.package_version }}
-          body: |
-            Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**, compiled from the official `sqlite.org` amalgamation with one aligned set of compile options.
-
-            **Verifiable build & self-contained source archive**
-            - Exact compilation source archived in this release: `${{ needs.resolve-version.outputs.source_archive_name }}` (SHA3-256 `${{ needs.resolve-version.outputs.source_sha3_256 }}`, SHA-256 `${{ needs.resolve-version.outputs.source_sha256 }}`)
-            - Check-in `${{ needs.resolve-version.outputs.source_id }}` confirmed across sqlite.org download metadata, sqlite.org Fossil, and the github.com/sqlite/sqlite mirror${{ needs.resolve-version.outputs.source_pinned == 'true' && ' (plus committed build/sqlite-source-lock.json)' || '' }}
-            - Bit-for-bit reproducible: every binary was built twice on separate fresh runners and compared before packing
-            - SLSA v1 provenance attestation for the `.nupkg`, `manifest.json`, `${{ needs.resolve-version.outputs.source_archive_name }}`, and all 32 native binaries (Sigstore Rekor transparency log)
-            - `manifest.json` records per-file SHA-256, source evidence, exact toolchain versions, and runner images; CI run: ${{ env.BUILD_URL }}
-
-            Verify this release yourself:
-            ```bash
-            python scripts/verify_release.py --version ${{ needs.resolve-version.outputs.package_version }} --all-files
-            gh attestation verify <file> --repo ${{ github.repository }}
-            ```
+          body_path: release-notes.md
+          generate_release_notes: true
           files: |
             dist/*.nupkg
             dist/SHA256SUMS.txt

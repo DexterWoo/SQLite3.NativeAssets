@@ -183,6 +183,62 @@ def parse_pe_imports(dll_path: Path) -> list[str]:
     return imports
 
 
+def extract_pe_version_resource(dll_path: Path) -> bytes:
+    """Locate and return raw RT_VERSION (type 16) resource bytes from a PE DLL."""
+    data, dd_off, sections = _parse_pe_layout(dll_path)
+    # Data Directory index 2 is Resource Table (16 bytes after Export Table entry).
+    rsrc_rva, rsrc_size = struct.unpack_from("<II", data, dd_off + 16)
+    if rsrc_rva == 0 or rsrc_size == 0:
+        raise RuntimeError(f"{dll_path}: missing PE Resource Table (.rsrc / VERSIONINFO)")
+
+    rsrc_base = _rva_to_offset(dll_path, sections, rsrc_rva)
+
+    def read_entries(dir_off: int) -> list[tuple[int, int]]:
+        num_named, num_id = struct.unpack_from("<HH", data, dir_off + 12)
+        entries: list[tuple[int, int]] = []
+        pos = dir_off + 16
+        for _ in range(num_named + num_id):
+            name_or_id, offset_to_data = struct.unpack_from("<II", data, pos)
+            entries.append((name_or_id, offset_to_data))
+            pos += 8
+        return entries
+
+    # Level 1: Resource Type -> RT_VERSION (16)
+    type_entry = next((off for rid, off in read_entries(rsrc_base) if rid == 16), None)
+    if type_entry is None or not (type_entry & 0x80000000):
+        raise RuntimeError(f"{dll_path}: PE Resource Table does not contain RT_VERSION (16)")
+
+    # Level 2: Resource Name/ID (pick first)
+    name_entries = read_entries(rsrc_base + (type_entry & 0x7FFFFFFF))
+    if not name_entries or not (name_entries[0][1] & 0x80000000):
+        raise RuntimeError(f"{dll_path}: malformed RT_VERSION name directory")
+
+    # Level 3: Language (pick first) -> IMAGE_RESOURCE_DATA_ENTRY
+    lang_entries = read_entries(rsrc_base + (name_entries[0][1] & 0x7FFFFFFF))
+    if not lang_entries or (lang_entries[0][1] & 0x80000000):
+        raise RuntimeError(f"{dll_path}: malformed RT_VERSION language directory")
+
+    data_entry_off = rsrc_base + lang_entries[0][1]
+    data_rva, data_size = struct.unpack_from("<II", data, data_entry_off)
+    if data_rva == 0 or data_size < 64:
+        raise RuntimeError(f"{dll_path}: empty RT_VERSION data entry")
+
+    payload_off = _rva_to_offset(dll_path, sections, data_rva)
+    return data[payload_off : payload_off + data_size]
+
+
+def verify_pe_version_info(dll_path: Path) -> str:
+    raw = extract_pe_version_resource(dll_path)
+    text = raw.decode("utf-16le", errors="ignore")
+    for required_token in ("VS_VERSION_INFO", "SQLite", "SQLite3.NativeAssets"):
+        if required_token not in text:
+            raise RuntimeError(f"{dll_path}: RT_VERSION resource missing expected token '{required_token}'")
+    match = re.search(r"FileVersion\x00+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", text)
+    if not match:
+        raise RuntimeError(f"{dll_path}: RT_VERSION resource missing FileVersion string")
+    return match.group(1)
+
+
 def verify_elf_header(so_path: Path, expected: tuple[int, int | None, int]) -> None:
     head = so_path.read_bytes()[:20]
     if len(head) < 20 or head[:4] != b"\x7fELF":
@@ -229,7 +285,8 @@ def verify_portable(runtimes_dir: Path, check_all: bool) -> None:
                 f"{dll}: unexpected PE DLL imports {disallowed} "
                 "(must be /MT static CRT with only KERNEL32.dll)"
             )
-        print(f"[ok] PE {rid}: machine=0x{machine:04X}, {len(exports)} exports, imports={imports}")
+        file_ver = verify_pe_version_info(dll)
+        print(f"[ok] PE {rid}: machine=0x{machine:04X}, {len(exports)} exports, imports={imports}, FileVersion={file_ver}")
 
     for rid, elf_spec in ELF_TARGETS.items():
         so = runtimes_dir / rid / "native" / "libe_sqlite3.so"
@@ -269,6 +326,10 @@ def verify_linux(runtimes_dir: Path) -> None:
         if missing_syms:
             raise RuntimeError(f"{so}: missing defined dynamic exports {missing_syms}")
 
+        comment = run_text(["readelf", "-p", ".comment", str(so)])
+        if "SQLite3.NativeAssets" not in comment:
+            raise RuntimeError(f"{so}: missing SQLite3.NativeAssets provenance in ELF .comment section")
+
         ver_info = run_text(["readelf", "--version-info", str(so)])
         glibc_vers = [
             (int(m[0]), int(m[1]), int(m[2] or 0))
@@ -299,6 +360,9 @@ def verify_linux(runtimes_dir: Path) -> None:
             raise RuntimeError(f"{so}: missing defined dynamic exports {missing_syms}")
 
         phdrs = run_text(["readelf", "-lW", str(so)])
+        comment = run_text(["readelf", "-p", ".comment", str(so)])
+        if "SQLite3.NativeAssets" not in comment:
+            raise RuntimeError(f"{so}: missing SQLite3.NativeAssets provenance in ELF .comment section")
         load_lines = [line.strip() for line in phdrs.splitlines() if line.strip().startswith("LOAD")]
         if not load_lines:
             raise RuntimeError(f"{so}: no PT_LOAD segments found")
@@ -344,6 +408,10 @@ def verify_macos(runtimes_dir: Path) -> None:
         install_id = run_text(["otool", "-D", str(dylib)])
         if "@rpath/libe_sqlite3.dylib" not in install_id:
             raise RuntimeError(f"{dylib}: unexpected install_name:\n{install_id}")
+
+        otool_l = run_text(["otool", "-L", str(dylib)])
+        if not re.search(r"current version [1-9]\d*\.\d+\.\d+", otool_l):
+            raise RuntimeError(f"{dylib}: missing non-zero Mach-O current version in otool -L:\n{otool_l}")
 
         load_cmds = run_text(["otool", "-l", str(dylib)])
         _assert_macho_platform(dylib, load_cmds, expected_platform)

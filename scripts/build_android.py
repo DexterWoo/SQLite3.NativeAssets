@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from build_metadata import resolve_short_commit, write_elf_provenance_c
 from sqlite_upstream import (
     download_amalgamation,
     get_latest_version,
@@ -60,6 +61,8 @@ def validate_elf(path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Android libe_sqlite3.so via Android NDK.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
+    parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
+    parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument("--ndk-home", type=Path, default=None, help="Android NDK root path")
@@ -67,6 +70,8 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     version = args.version or get_latest_version()
+    package_version = args.package_version or version
+    commit = resolve_short_commit(args.commit, repo_root)
     sqlite3_c = download_amalgamation(version, args.work_dir)
     common_flags = load_common_flags(repo_root)
     ndk_bin = find_ndk_bin(args.ndk_home)
@@ -81,6 +86,14 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         out_so = out_dir / "libe_sqlite3.so"
 
+        provenance_c = write_elf_provenance_c(
+            args.work_dir / "provenance" / rid / "provenance.c",
+            sqlite_version=version,
+            package_version=package_version,
+            commit=commit,
+            rid=rid,
+        )
+
         cmd = [
             str(compiler),
             "-shared",
@@ -90,6 +103,7 @@ def main() -> int:
             # Required for Android 15+ 16 KB page-size compatibility on Google Play.
             "-Wl,-z,max-page-size=16384",
             str(sqlite3_c),
+            str(provenance_c),
             "-o",
             str(out_so),
             "-llog",

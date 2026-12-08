@@ -141,23 +141,22 @@ Combine `<PublishAot>true</PublishAot>` with a single-RID publish (e.g. `dotnet 
 
 | Family | Runtime Identifiers (RIDs) | Binary | Upstream Source |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64, x86)** | `win-x64`, `win-x86` | `e_sqlite3.dll` | Official `sqlite.org` prebuilt DLL (SHA3-256 verified) |
-| **Windows (ARM64)** | `win-arm64` | `e_sqlite3.dll` | Official amalgamation (MSVC ARM64, `/MT` static CRT — `KERNEL32.dll` only) |
-| **Linux (glibc)** | `linux-x64`, `linux-x86`, `linux-arm64`, `linux-arm`, `linux-armel`, `linux-riscv64`, `linux-s390x`, `linux-ppc64le`, `linux-mips64` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, glibc 2.17 / 2.19 / 2.27 ABI) |
-| **Linux (musl)** | `linux-musl-x64`, `linux-musl-arm64`, `linux-musl-arm`, `linux-musl-riscv64`, `linux-musl-s390x` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, musl) |
-| **macOS** | `osx-x64`, `osx-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode) |
-| **MacCatalyst** | `maccatalyst-x64`, `maccatalyst-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode) |
-| **Android** | `android-arm64`, `android-arm`, `android-x64`, `android-x86` | `libe_sqlite3.so` | Official amalgamation (Android NDK API 21, 16 KB page-aligned) |
+| **Windows** | `win-x64`, `win-x86`, `win-arm64` | `e_sqlite3.dll` | Official amalgamation (MSVC `/MT` + `/GL /LTCG` + `VERSIONINFO`, `KERNEL32.dll` only) |
+| **Linux (glibc)** | `linux-x64`, `linux-x86`, `linux-arm64`, `linux-arm`, `linux-armel`, `linux-riscv64`, `linux-s390x`, `linux-ppc64le`, `linux-mips64` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, glibc 2.17 / 2.19 / 2.27 ABI, ELF `.comment` provenance) |
+| **Linux (musl)** | `linux-musl-x64`, `linux-musl-arm64`, `linux-musl-arm`, `linux-musl-riscv64`, `linux-musl-s390x` | `libe_sqlite3.so` | Official amalgamation (`zig cc`, musl, ELF `.comment` provenance) |
+| **macOS** | `osx-x64`, `osx-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode, Mach-O `current_version` + provenance) |
+| **MacCatalyst** | `maccatalyst-x64`, `maccatalyst-arm64` | `libe_sqlite3.dylib` | Official amalgamation (Xcode, Mach-O `current_version` + provenance) |
+| **Android** | `android-arm64`, `android-arm`, `android-x64`, `android-x86` | `libe_sqlite3.so` | Official amalgamation (Android NDK API 21, 16 KB page-aligned, ELF `.comment` provenance) |
 | **iOS** | `ios-arm64`, `iossimulator-arm64`, `iossimulator-x64` | `e_sqlite3.a` | Official amalgamation (Xcode) |
 | **Browser WASM** | `browser-wasm` (`net8.0`, `net9.0`, `net10.0`, `net11.0`) | `e_sqlite3.a` | Official amalgamation (.NET `wasm-tools` Emscripten) |
 
-> **Why `win-arm64` is compiled from the official amalgamation:** Upstream `sqlite.org` currently builds its prebuilt `sqlite-dll-win-arm64` zip with a different recipe from `win-x64`/`win-x86` — omitting `SQLITE_ENABLE_SESSION`, `SQLITE_ENABLE_PREUPDATE_HOOK`, and `SQLITE_ENABLE_RBU` (79 exported symbols, including `sqlite3session_*` / `sqlite3changeset_*` / `sqlite3changegroup_*` APIs bound by `System.Data.SQLite`). To guarantee full feature parity and zero migration regressions from `SourceGear.sqlite3`, `win-arm64` is built in CI from the SHA3-256-verified official `sqlite-amalgamation` using MSVC ARM64 with `/MT` static CRT (no Visual C++ Redistributable dependency — importing only `KERNEL32.dll`, identical to the official `win-x64` / `win-x86` DLLs). CI monitors upstream `sqlite-dll-win-arm64` on every build and will switch back to the official prebuilt binary once upstream reaches full parity.
+> **Why all binaries (including Windows) are compiled from the official amalgamation:** Building every target from the single SHA3-256-verified official `sqlite-amalgamation` guarantees 100% compile-flag and exported-symbol parity across `win-x64`, `win-x86`, `win-arm64`, Linux, macOS, Android, and iOS (avoiding upstream `win-arm64` missing `SESSION`/`PREUPDATE_HOOK`/`RBU` exports), produces significantly smaller optimized Windows DLLs via MSVC `/O2 /MT /GL /LTCG /OPT:REF /OPT:ICF` with zero Visual C++ Redistributable dependency (`KERNEL32.dll` only), and embeds native version & CI provenance metadata (`VS_VERSION_INFO` on Windows, ELF `.comment` on Linux/Android, and Mach-O `current_version` on macOS/MacCatalyst).
 >
 > **Note on `.NET 11` and future `.NET 12+`:** Desktop, server, and mobile targets (`.dll`, `.so`, `.dylib`, iOS `.a`) work across all `.NET 5+` releases — including `.NET 11` and future `.NET 12+` — via the package's `netstandard2.0` assets and MSBuild targets. Only `browser-wasm` requires a TFM-matched static archive built against each released .NET SDK's Emscripten ABI (currently `net8.0` through `net11.0`).
 
 ## Compile Options
 
-`win-arm64` and all non-Windows binaries are compiled from the official `sqlite.org` amalgamation using flags aligned with the official Windows `win-x64`/`win-x86` DLLs (preserving standard SQLite SQL defaults):
+All binaries across every platform are compiled from the official `sqlite.org` amalgamation using one consistent set of compile flags (preserving standard SQLite SQL defaults):
 
 - `SQLITE_THREADSAFE=1` (`0` on `browser-wasm`)
 - `SQLITE_ENABLE_COLUMN_METADATA`, `SQLITE_ENABLE_FTS3`, `SQLITE_ENABLE_FTS3_PARENTHESIS`, `SQLITE_ENABLE_FTS4`, `SQLITE_ENABLE_FTS5`

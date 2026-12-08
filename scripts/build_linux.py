@@ -11,6 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from build_metadata import resolve_short_commit, write_elf_provenance_c
 from sqlite_upstream import (
     download_amalgamation,
     get_latest_version,
@@ -47,12 +48,23 @@ def build_one(
     zig_exe: str,
     common_flags: list[str],
     sqlite3_c: Path,
+    sqlite_version: str,
+    package_version: str,
+    commit: str,
     output_root: Path,
     work_dir: Path,
 ) -> tuple[str, Path, int]:
     out_dir = output_root / "runtimes" / rid / "native"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_so = out_dir / "libe_sqlite3.so"
+
+    provenance_c = write_elf_provenance_c(
+        work_dir / "provenance" / rid / "provenance.c",
+        sqlite_version=sqlite_version,
+        package_version=package_version,
+        commit=commit,
+        rid=rid,
+    )
 
     env = os.environ.copy()
     env["ZIG_LOCAL_CACHE_DIR"] = str((work_dir / "zig-cache" / rid).resolve())
@@ -69,6 +81,7 @@ def build_one(
         *common_flags,
         "-Wl,-soname,libe_sqlite3.so",
         str(sqlite3_c),
+        str(provenance_c),
         "-o",
         str(out_so),
         *link_libs,
@@ -82,6 +95,8 @@ def build_one(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Linux glibc/musl libe_sqlite3.so via zig cc.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
+    parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
+    parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument(
@@ -98,6 +113,8 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     version = args.version or get_latest_version()
+    package_version = args.package_version or version
+    commit = resolve_short_commit(args.commit, repo_root)
     sqlite3_c = download_amalgamation(version, args.work_dir)
     common_flags = load_common_flags(repo_root)
 
@@ -120,6 +137,9 @@ def main() -> int:
                 args.zig,
                 common_flags,
                 sqlite3_c,
+                version,
+                package_version,
+                commit,
                 args.output,
                 args.work_dir,
             )

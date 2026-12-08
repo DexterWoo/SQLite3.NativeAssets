@@ -45,6 +45,8 @@ string[] coreOptions =
     "ENABLE_DBPAGE_VTAB",
     "ENABLE_DBSTAT_VTAB",
     "ENABLE_FTS3",
+    "ENABLE_FTS3_PARENTHESIS",
+    "ENABLE_FTS4",
     "ENABLE_FTS5",
     "ENABLE_GEOPOLY",
     "ENABLE_MATH_FUNCTIONS",
@@ -53,39 +55,21 @@ string[] coreOptions =
     "ENABLE_RBU",
     "ENABLE_RTREE",
     "ENABLE_SESSION",
+    "ENABLE_SNAPSHOT",
     "ENABLE_STMTVTAB",
     "THREADSAFE=1",
+    "USE_URI",
 ];
 
 foreach (var opt in coreOptions)
 {
     if (!compileOptions.Contains(opt))
     {
-        throw new Exception($"Missing required core compile option: {opt}");
+        throw new Exception($"Missing required compile option: {opt}");
     }
 }
 
-int verifiedCount = coreOptions.Length;
-if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-{
-    string[] nonWindowsOptions =
-    [
-        "ENABLE_FTS3_PARENTHESIS",
-        "ENABLE_FTS4",
-        "ENABLE_SNAPSHOT",
-        "USE_URI",
-    ];
-    foreach (var opt in nonWindowsOptions)
-    {
-        if (!compileOptions.Contains(opt))
-        {
-            throw new Exception($"Missing required non-Windows compile option: {opt}");
-        }
-    }
-    verifiedCount += nonWindowsOptions.Length;
-}
-
-Console.WriteLine($"Verified {verifiedCount} compile options ({compileOptions.Count} total).");
+Console.WriteLine($"Verified {coreOptions.Length} compile options ({compileOptions.Count} total).");
 
 // 3. Check CRUD, transactions, parameterized queries, and column metadata
 using (var tx = conn.BeginTransaction())

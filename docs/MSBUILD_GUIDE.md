@@ -1,5 +1,7 @@
 # Controlling Native Asset Copying (MSBuild)
 
+![MSBuild Native Asset Layout Modes](assets/msbuild-layouts.png)
+
 By default (`Auto`), `.NET 5+` follows standard SDK rules and `.NET Framework 4.7.1+` copies `e_sqlite3.dll` to the output root (`Flat`) for concrete platforms (`Platform` or `PlatformTarget`) or `x64/`, `x86/`, `arm64/` side-by-side (`ArchFolders`) for `AnyCPU`.
 
 Versioned and distro-specific RIDs (such as `fedora.41-x64`, `alpine.3.21-x64`, `win10-x64`, or `osx.15-arm64`) automatically fall back to their matching portable RID (`linux-x64`, `linux-musl-x64`, `win-x64`, `osx-arm64`).

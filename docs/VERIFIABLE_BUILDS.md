@@ -1,5 +1,7 @@
 # Verifiable & Reproducible Builds, Hardening, and Verification
 
+![End-to-End Verifiable and Reproducible Supply Chain](assets/verifiable-pipeline.png)
+
 Anyone can trace every binary in `SQLite3.NativeAssets` back to the exact upstream SQLite source archive and the exact build recipe that produced it, at any time, without having to trust this project. Each claim is backed by a party other than us:
 
 | Claim | Evidence | Who vouches for it |

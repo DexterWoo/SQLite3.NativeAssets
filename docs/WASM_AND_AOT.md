@@ -2,14 +2,14 @@
 
 [← README](../README.md) · [MSBuild Guide](MSBUILD_GUIDE.md) · **WASM, iOS & NativeAOT** · [Verifiable Builds](VERIFIABLE_BUILDS.md)
 
-## 1. Blazor WebAssembly (`net8.0` – `net11.0`)
+## 1. Blazor WebAssembly (net8.0 – net11.0)
 
-Each `.NET` release ships a distinct Emscripten ABI. `SQLite3.NativeAssets` packages dedicated per-TFM archives (`runtimes/browser-wasm/nativeassets/net{8.0,9.0,10.0,11.0}/e_sqlite3.a`) built with `SQLITE_THREADSAFE=0`, `SQLITE_OMIT_LOAD_EXTENSION=1`, and full `FTS5` / `RTREE` / `GEOPOLY` / `SESSION` parity.
+Each `.NET` release ships its own Emscripten ABI. `SQLite3.NativeAssets` includes dedicated per-TFM archives (`runtimes/browser-wasm/nativeassets/net{8.0,9.0,10.0,11.0}/e_sqlite3.a`) compiled with `SQLITE_THREADSAFE=0`, `SQLITE_OMIT_LOAD_EXTENSION=1`, and full `FTS5` / `RTREE` / `GEOPOLY` / `SESSION` parity.
 
-- **Direct & transitive parity**: Symmetric `build/<tfm>/` and `buildTransitive/<tfm>/` targets register `<NativeFileReference>` automatically.
-- **Clean `wwwroot`**: `e_sqlite3.a` is linked at compile time and stripped from `CopyLocal` publish output.
+- **Direct & transitive projects**: Matching `build/<tfm>/` and `buildTransitive/<tfm>/` targets inject `<NativeFileReference>` automatically.
+- **Clean publish output**: `e_sqlite3.a` links statically into `dotnet.native.wasm` without leaking into `wwwroot/_framework`.
 
-### Setup
+### Project Configuration
 
 ```bash
 dotnet workload install wasm-tools
@@ -36,21 +36,21 @@ dotnet workload install wasm-tools
 SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
 ```
 
-> **Shared client projects without SQLite**: Set `<SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>` to suppress `<NativeFileReference>` when `WasmBuildNative` is disabled.
+If a shared project references `SQLite3.NativeAssets` transitively without enabling `WasmBuildNative`, set `<SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>` to skip `<NativeFileReference>`.
 
 ## 2. iOS, Simulator & MacCatalyst
 
-| Platform | RIDs | Artifact | Linking |
+| Platform | RIDs | Artifact | Linking Mode |
 | :--- | :--- | :--- | :--- |
 | **iOS Device** | `ios-arm64` | `e_sqlite3.a` | Static AOT (`iOS 12.0+`, `OMIT_LOAD_EXTENSION=1`) |
 | **iOS Simulator** | `iossimulator-arm64`, `iossimulator-x64` | `e_sqlite3.a` | Static AOT (`OMIT_LOAD_EXTENSION=1`) |
 | **MacCatalyst** | `maccatalyst-arm64`, `maccatalyst-x64` | `libe_sqlite3.dylib` | Dynamic `@rpath` (`MacABI 14.2+`) |
 
-No extra MSBuild flags are required for `.NET for iOS` or `.NET MAUI`.
+No extra MSBuild properties are required for `.NET for iOS` or `.NET MAUI`.
 
-## 3. Desktop & Server NativeAOT (`PublishAot=true`)
+## 3. Desktop & Server NativeAOT
 
-Windows, Linux (`glibc` & `musl`), and macOS targets load `e_sqlite3` dynamically via P/Invoke — do **not** add `<DirectPInvoke Include="e_sqlite3" />`.
+Windows, Linux (`glibc` and `musl`), and macOS NativeAOT builds resolve `e_sqlite3` dynamically via P/Invoke — do **not** add `<DirectPInvoke Include="e_sqlite3" />`.
 
 ```xml
 <PropertyGroup>

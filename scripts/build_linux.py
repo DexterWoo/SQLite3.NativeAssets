@@ -46,7 +46,7 @@ LINUX_TARGETS: dict[str, tuple[str, list[str]]] = {
 ELF_HARDENING_FLAGS: tuple[str, ...] = (
     "-fvisibility=hidden",
     '-DSQLITE_API=__attribute__((visibility("default")))',
-    "-Wl,-Bsymbolic-functions",
+    "-fno-semantic-interposition",
     "-Wl,-z,relro,-z,now",
     "-Wl,-z,noexecstack",
 )

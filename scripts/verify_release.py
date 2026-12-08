@@ -3,12 +3,14 @@
 
 Checks (each backed by a different party):
   attestation   GitHub-issued SLSA provenance, logged in the public Sigstore Rekor transparency log,
-                binding the .nupkg / manifest.json to this repository's build-and-release workflow
+                binding the .nupkg, manifest.json, archived sqlite-amalgamation-*.zip, and native
+                binaries to this repository's build-and-release workflow
   manifest      every native binary inside the release .nupkg matches the attested manifest.json
   nuget.org     the package served by NuGet.org is identical to the attested release (only the
                 NuGet repository signature file is added) and its signature is valid
-  upstream      the SQLite check-in compiled (SQLITE_SOURCE_ID) matches both sqlite.org's Fossil
-                repository and the official github.com/sqlite/sqlite mirror
+  upstream      the archived amalgamation .zip hashes to the expected SHA3-256 / SHA-256, contains
+                the exact SQLITE_SOURCE_ID check-in, and matches sqlite.org Fossil, the official
+                github.com/sqlite/sqlite mirror, and build/sqlite-source-lock.json (when pinned)
   local copy    optional: a .nupkg from your own NuGet cache matches the attested release
 """
 
@@ -21,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -31,7 +34,7 @@ PACKAGE_ID = "SQLite3.NativeAssets"
 RELEASE_URL = "https://github.com/{repo}/releases/download/v{version}/{name}"
 NUGET_URL = "https://api.nuget.org/v3-flatcontainer/{id}/{version}/{id}.{version}.nupkg"
 NUGET_SIGNATURE = ".signature.p7s"
-USER_AGENT = "SQLite3.NativeAssets-VerifyRelease/1.0"
+USER_AGENT = "SQLite3.NativeAssets-VerifyRelease/1.1"
 
 PASS, FAIL, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
 
@@ -67,6 +70,10 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha3_256_bytes(data: bytes) -> str:
+    return hashlib.sha3_256(data).hexdigest()
+
+
 def zip_entry_hashes(nupkg: Path) -> dict[str, str]:
     with zipfile.ZipFile(nupkg) as zf:
         return {i.filename: sha256_bytes(zf.read(i)) for i in zf.infolist() if not i.is_dir()}
@@ -91,14 +98,30 @@ def gh_attestation(path: Path) -> tuple[bool, str]:
         return True, "verified"
 
 
-def check_attestations(report: Report, nupkg: Path, manifest_path: Path, all_files: bool, tmp: Path) -> None:
+def check_attestations(
+    report: Report,
+    nupkg: Path,
+    manifest_path: Path,
+    source_zip: Path | None,
+    all_files: bool,
+    tmp: Path,
+) -> None:
     if not shutil.which("gh"):
-        report.add(SKIP, "attestation", "GitHub CLI 'gh' not found (https://cli.github.com) - install it to verify")
+        report.add(
+            FAIL,
+            "attestation",
+            "GitHub CLI 'gh' not found (https://cli.github.com) — install 'gh' or pass --skip-attestation explicitly",
+        )
         return
     ok, detail = gh_attestation(nupkg)
     report.add(PASS if ok else FAIL, "attestation: .nupkg", detail)
+
     ok, detail = gh_attestation(manifest_path)
-    report.add(PASS if ok else WARN, "attestation: manifest.json", detail if ok else f"not attested ({detail})")
+    report.add(PASS if ok else FAIL, "attestation: manifest.json", detail if ok else f"untrusted manifest ({detail})")
+
+    if source_zip is not None and source_zip.is_file():
+        ok, detail = gh_attestation(source_zip)
+        report.add(PASS if ok else FAIL, "attestation: source archive", detail)
 
     if all_files:
         extract = tmp / "attest-runtimes"
@@ -153,28 +176,85 @@ def compare_packages(report: Report, label: str, candidate: Path, release_nupkg:
         )
 
 
-def check_upstream(report: Report, manifest: dict) -> None:
+def check_upstream(report: Report, manifest: dict, source_zip: Path | None, tmp: Path) -> None:
     source = manifest.get("source") or {}
-    checkin = source.get("checkin", "")
-    if not checkin:
-        report.add(WARN, "upstream", "release predates source evidence in manifest.json")
+    checkin = str(source.get("checkin", "")).strip()
+    expected_sha3 = str(source.get("sha3_256", "")).strip().lower()
+    if not checkin or not expected_sha3:
+        report.add(WARN, "upstream", "release predates full source evidence in manifest.json")
         return
+
+    from sqlite_upstream import (  # noqa: PLC0415
+        checkin_from_source_id,
+        fetch_download_products,
+        find_product,
+        load_source_lock,
+        parse_source_id,
+        safe_extract_zip,
+    )
     from verify_upstream_source import fossil_checkin, github_mirror_checkin  # noqa: PLC0415
 
     version = manifest["sqliteVersion"]
     for label, fetch in (("sqlite.org Fossil", fossil_checkin), ("github.com/sqlite/sqlite", github_mirror_checkin)):
         try:
             value = fetch(version)
-        except Exception as exc:  # network or parsing failure is reported, not fatal
+        except Exception as exc:
             report.add(WARN, f"upstream: {label}", f"unreachable ({exc})")
             continue
         report.add(PASS if value == checkin else FAIL, f"upstream: {label}", value)
-    report.add(PASS, "upstream: archive SHA3-256", f"{source.get('sha3_256', '')} ({source.get('url', '')})")
+
+    # Verify SHA3-256 against committed lockfile (if pinned) and live sqlite.org download.html (if current)
+    lock = load_source_lock().get(version, {})
+    if lock.get("sha3_256"):
+        lock_sha3 = str(lock["sha3_256"]).lower()
+        report.add(
+            PASS if lock_sha3 == expected_sha3 else FAIL,
+            "upstream: lockfile SHA3-256",
+            lock_sha3,
+        )
+
+    try:
+        live_entry = find_product("sqlite-amalgamation", version, ".zip", products=fetch_download_products())
+        if live_entry.sha3_256:
+            report.add(
+                PASS if live_entry.sha3_256.lower() == expected_sha3 else FAIL,
+                "upstream: sqlite.org SHA3-256",
+                live_entry.sha3_256.lower(),
+            )
+    except Exception:
+        pass  # Historical version no longer on download.html; verified via lockfile / release archive below.
+
+    # Cryptographically verify the archived amalgamation .zip attached to the GitHub Release
+    if source_zip is not None and source_zip.is_file():
+        archive_meta = manifest.get("sourceArchive") or {}
+        raw = source_zip.read_bytes()
+        actual_sha256 = sha256_bytes(raw)
+        actual_sha3 = sha3_256_bytes(raw)
+        expected_sha256 = str(archive_meta.get("sha256", "")).lower()
+        sha_ok = (actual_sha3 == expected_sha3) and (not expected_sha256 or actual_sha256 == expected_sha256)
+        report.add(
+            PASS if sha_ok else FAIL,
+            "release source archive hashes",
+            f"sha3-256:{actual_sha3[:16]}... sha256:{actual_sha256[:16]}...",
+        )
+        extract_dir = tmp / "src-verify"
+        safe_extract_zip(source_zip, extract_dir)
+        sqlite3_c_files = list(extract_dir.rglob("sqlite3.c"))
+        if not sqlite3_c_files:
+            report.add(FAIL, "release source archive content", "sqlite3.c missing from archive")
+        else:
+            actual_source_id = parse_source_id(sqlite3_c_files[0])
+            actual_checkin = checkin_from_source_id(actual_source_id)
+            report.add(
+                PASS if actual_checkin == checkin else FAIL,
+                "release source archive check-in",
+                actual_source_id,
+            )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify a published SQLite3.NativeAssets release end-to-end.")
-    parser.add_argument("--version", required=True, help="Package version, e.g. 3.55.1")
+    parser.add_argument("--version", required=True, help="Package version, e.g. 3.55.0.1")
     parser.add_argument("--nupkg", type=Path, default=None, help="Your own copy of the .nupkg to compare (optional)")
     parser.add_argument("--all-files", action="store_true", help="Also verify the attestation of every native binary")
     parser.add_argument("--skip-attestation", action="store_true")
@@ -187,12 +267,25 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="sqlite_verify_release_") as tmp_str:
         tmp = Path(tmp_str)
         nupkg = download(RELEASE_URL.format(repo=REPO, version=args.version, name=name), tmp / name)
-        manifest_path = download(RELEASE_URL.format(repo=REPO, version=args.version, name="manifest.json"), tmp / "manifest.json")
+        manifest_path = download(
+            RELEASE_URL.format(repo=REPO, version=args.version, name="manifest.json"), tmp / "manifest.json"
+        )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         print(f"[info] Release v{args.version}: commit {manifest.get('commit', '?')}, build {manifest.get('buildUrl', 'n/a')}")
 
+        source_zip: Path | None = None
+        archive_meta = manifest.get("sourceArchive") or {}
+        if archive_meta.get("name"):
+            src_name = archive_meta["name"]
+            try:
+                source_zip = download(
+                    RELEASE_URL.format(repo=REPO, version=args.version, name=src_name), tmp / src_name
+                )
+            except urllib.error.HTTPError as exc:
+                report.add(FAIL, "release source archive", f"missing {src_name} on GitHub Release ({exc})")
+
         if not args.skip_attestation:
-            check_attestations(report, nupkg, manifest_path, args.all_files, tmp)
+            check_attestations(report, nupkg, manifest_path, source_zip, args.all_files, tmp)
         check_manifest(report, nupkg, manifest)
         if not args.skip_nuget:
             pkg_lower = PACKAGE_ID.lower()
@@ -201,7 +294,7 @@ def main() -> int:
         if args.nupkg:
             compare_packages(report, "local copy", args.nupkg, nupkg)
         if not args.skip_upstream:
-            check_upstream(report, manifest)
+            check_upstream(report, manifest, source_zip, tmp)
 
     report.summary()
     return 1 if report.failed else 0

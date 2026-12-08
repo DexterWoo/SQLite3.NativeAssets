@@ -44,7 +44,7 @@ def resolve_short_commit(cli_commit: str, repo_root: Path) -> str:
 
 
 def resolve_build_url(cli_build_url: str = "") -> str:
-    """Resolve the GitHub Actions run URL (or repository URL for local builds)."""
+    """Resolve the GitHub Actions run URL (or repository URL for local builds) for manifest metadata."""
     candidate = cli_build_url.strip()
     if candidate:
         return candidate
@@ -69,12 +69,16 @@ def format_build_description(
     source_url: str = "",
     build_url: str = "",
 ) -> str:
-    """Format the traceable build description carrying exact source and CI run URLs."""
+    """Format the traceable build description carrying the exact source URL and the CI run URL.
+
+    The run URL is part of the binary's fingerprint (the Actions link is shown in the file properties).
+    Rebuilds stay bit-for-bit reproducible because the same URL is recorded in the attested manifest.json
+    and is passed back to the build scripts automatically by ``scripts/reproduce.py release``.
+    """
     ver = sqlite_version.strip()
     lead = f"SQLite {ver} native library" if ver else "SQLite native library"
     src = source_url.strip() or "https://sqlite.org/download.html"
-    bld = resolve_build_url(build_url)
-    return f"{lead} built from {src} via {bld}"
+    return f"{lead} built from {src} via {resolve_build_url(build_url)}"
 
 
 def _format_provenance_details(
@@ -229,6 +233,36 @@ def write_apple_provenance_c(
     dest.write_text(
         'static const char sqlite3_nativeassets_provenance[] '
         '__attribute__((used, section("__TEXT,__const"))) = '
+        f'"{_c_escape(comment)}";\n',
+        encoding="utf-8",
+    )
+    return dest
+
+
+def write_wasm_provenance_c(
+    dest: Path,
+    sqlite_version: str,
+    package_version: str = "",
+    commit: str = "",
+    rid: str = "",
+    source_url: str = "",
+    build_url: str = "",
+    source_sha3_256: str = "",
+) -> Path:
+    """Write a companion C unit embedding deterministic provenance metadata in WebAssembly static archives."""
+    comment = format_provenance_comment(
+        sqlite_version=sqlite_version,
+        package_version=package_version,
+        commit=commit,
+        rid=rid,
+        source_url=source_url,
+        build_url=build_url,
+        source_sha3_256=source_sha3_256,
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        'static const char sqlite3_nativeassets_provenance[] '
+        '__attribute__((used)) = '
         f'"{_c_escape(comment)}";\n',
         encoding="utf-8",
     )

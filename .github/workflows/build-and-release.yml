@@ -13,7 +13,7 @@ on:
         required: false
         default: ""
       package_revision:
-        description: "Optional 4th version segment for repackaging (e.g. 1 -> 3.54.1.1)"
+        description: "Optional 4th version segment for repackaging (e.g. 1 -> 3.55.0.1)"
         required: false
         default: ""
       publish_nuget:
@@ -55,10 +55,11 @@ permissions:
   contents: read
 
 # Supply-chain policy:
-#   * Runner images are pinned (no *-latest) and every action is pinned to a full commit SHA.
-#   * The upstream amalgamation is cross-verified against independent sources before compiling.
+#   * Runner OS families are fixed (no *-latest) and every action is pinned to a full commit SHA.
+#   * The upstream amalgamation is fetched once, cross-verified against independent sources, and
+#     distributed to all build jobs, attested via SLSA provenance, and archived in the GitHub Release.
 #   * Every platform is built twice on separate fresh runners ("build" / "rebuild"); packing only
-#     proceeds when all binaries are bit-for-bit identical.
+#     proceeds when all 32 binaries are bit-for-bit identical.
 env:
   PACKAGE_ID: SQLite3.NativeAssets
   BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -72,8 +73,12 @@ jobs:
       package_version: ${{ steps.resolve.outputs.package_version }}
       publish_nuget: ${{ steps.resolve.outputs.publish_nuget }}
       create_release: ${{ steps.resolve.outputs.create_release }}
+      source_url: ${{ steps.source.outputs.source_url }}
+      source_sha256: ${{ steps.source.outputs.source_sha256 }}
       source_sha3_256: ${{ steps.source.outputs.source_sha3_256 }}
       source_id: ${{ steps.source.outputs.source_id }}
+      source_pinned: ${{ steps.source.outputs.source_pinned }}
+      source_archive_name: ${{ steps.source.outputs.source_archive_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -116,8 +121,9 @@ jobs:
             sqlite_ver="$(python3 scripts/sqlite_upstream.py latest)"
           fi
 
-          if [[ ! "$sqlite_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid SQLite version '$sqlite_ver'. Expected <major>.<minor>.<patch>."
+          # Support both standard 3-segment (3.55.0) and rare 4-segment upstream hotfix SQLite releases.
+          if [[ ! "$sqlite_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid SQLite version '$sqlite_ver'. Expected <major>.<minor>.<patch>[.<subpatch>]."
             exit 1
           fi
 
@@ -127,6 +133,10 @@ jobs:
           fi
 
           if [[ -n "$pkg_rev" ]]; then
+            if [[ "$sqlite_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Cannot append numeric 4th segment revision '$pkg_rev' to 4-part upstream SQLite version '$sqlite_ver'."
+              exit 1
+            fi
             pkg_ver="${sqlite_ver}.${pkg_rev}"
           else
             pkg_ver="${sqlite_ver}"
@@ -138,11 +148,12 @@ jobs:
           echo "create_release=${release}" >> "$GITHUB_OUTPUT"
           echo "Resolved SQLite=${sqlite_ver}, Package=${pkg_ver}, publish=${publish}, release=${release}"
 
-      - name: Cross-verify upstream source (sqlite.org download page, Fossil, GitHub mirror, lock file)
+      - name: Cross-verify upstream source and freeze amalgamation archive snapshot
         id: source
         run: |
           python3 scripts/verify_upstream_source.py \
             --version "${{ steps.resolve.outputs.sqlite_version }}" \
+            --archive-out source-evidence \
             --json-out source-evidence/source.json \
             --github-output "$GITHUB_OUTPUT"
 
@@ -164,6 +175,7 @@ jobs:
     env:
       SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+      SQLITE_EXPECTED_URL: ${{ needs.resolve-version.outputs.source_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -171,13 +183,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build Windows x64, x86, and ARM64 e_sqlite3.dll via MSVC (/MT + /GL /LTCG + /Brepro + VERSIONINFO)
+      - name: Download verified upstream source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
+
+      - name: Build Windows x64, x86, and ARM64 e_sqlite3.dll via MSVC (/MT + /GL /LTCG + /GUARD:CF + /Brepro)
         run: |
           python scripts/build_windows.py `
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" `
             --package-version "${{ needs.resolve-version.outputs.package_version }}" `
             --commit "${{ github.sha }}" `
             --build-url "${{ env.BUILD_URL }}" `
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" `
             --output artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -198,12 +217,19 @@ jobs:
     env:
       SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+      SQLITE_EXPECTED_URL: ${{ needs.resolve-version.outputs.source_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Download verified upstream source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
 
       - name: Install Zig 0.14.1
         env:
@@ -228,6 +254,7 @@ jobs:
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
             --build-url "${{ env.BUILD_URL }}" \
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -248,12 +275,19 @@ jobs:
     env:
       SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+      SQLITE_EXPECTED_URL: ${{ needs.resolve-version.outputs.source_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Download verified upstream source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
 
       - name: Cross-compile Android shared libraries via NDK
         run: |
@@ -262,6 +296,7 @@ jobs:
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
             --build-url "${{ env.BUILD_URL }}" \
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -282,12 +317,19 @@ jobs:
     env:
       SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+      SQLITE_EXPECTED_URL: ${{ needs.resolve-version.outputs.source_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Download verified upstream source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
 
       - name: Build macOS, MacCatalyst, iOS, and iOS Simulator binaries
         run: |
@@ -296,6 +338,7 @@ jobs:
             --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --commit "${{ github.sha }}" \
             --build-url "${{ env.BUILD_URL }}" \
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -326,12 +369,19 @@ jobs:
     env:
       SQLITE_EXPECTED_SHA3_256: ${{ needs.resolve-version.outputs.source_sha3_256 }}
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
+      SQLITE_EXPECTED_URL: ${{ needs.resolve-version.outputs.source_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Download verified upstream source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-evidence
+          path: source-evidence
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -358,9 +408,11 @@ jobs:
         run: |
           python3 scripts/build_wasm.py \
             --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --package-version "${{ needs.resolve-version.outputs.package_version }}" \
             --tfm "${{ matrix.tfm }}" \
             --commit "${{ github.sha }}" \
             --build-url "${{ env.BUILD_URL }}" \
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" \
             --output artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -421,13 +473,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Download upstream source evidence
+      - name: Download upstream source evidence and verified amalgamation archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: source-evidence
           path: source-evidence
 
-      - name: Pack NuGet package
+      - name: Pack NuGet package and stage release assets (including SQLite source archive)
         run: |
           python3 scripts/pack_nuget.py \
             --package-id "${{ env.PACKAGE_ID }}" \
@@ -436,14 +488,16 @@ jobs:
             --commit "${{ github.sha }}" \
             --build-url "${{ env.BUILD_URL }}" \
             --source-evidence source-evidence/source.json \
+            --source-archive "source-evidence/${{ needs.resolve-version.outputs.source_archive_name }}" \
             --reproducible \
             --artifacts artifacts \
             --output dist \
             --require-all
 
-      - name: List package contents
+      - name: List package and release contents
         run: |
           unzip -l "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg"
+          ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -461,7 +515,6 @@ jobs:
         os: [windows-2025-vs2026, windows-11-arm, ubuntu-26.04, macos-15]
     runs-on: ${{ matrix.os }}
     env:
-      # SmokeTest asserts sqlite_source_id() reported by the loaded native library equals the cross-verified check-in.
       SQLITE_EXPECTED_SOURCE_ID: ${{ needs.resolve-version.outputs.source_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -483,7 +536,7 @@ jobs:
           name: nuget-package
           path: dist
 
-      - name: Verify System.Data.SQLite (Auto, Single, None copy modes)
+      - name: Verify System.Data.SQLite (Auto, Single, distro RID fallback, None copy modes)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -530,7 +583,26 @@ jobs:
           dotnet (Join-Path $outSingle "SmokeTest.dll") $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "Single SmokeTest run failed" }
 
-          # 3. CopyMode=None on net8.0
+          # 3. Distro / versioned RID fallback check (e.g. fedora.41-x64;alpine.3.21-x64;win10-x64;osx.15-arm64)
+          $outFallback = "work/out-rid-fallback"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj `
+            -p:NativePackageId=$pkgId `
+            -p:NativePackageVersion=$pkgVer `
+            "-p:SQLite3NativeRids=fedora.41-x64|alpine.3.21-x64|win10-x64|osx.15-arm64" `
+            -o $outFallback
+          if ($LASTEXITCODE -ne 0) { throw "Distro/versioned RID fallback build failed" }
+          $fallbackFiles = @(Get-SqliteOutputs $outFallback)
+          $expectedFallback = @(
+            "runtimes/linux-musl-x64/native/libe_sqlite3.so",
+            "runtimes/linux-x64/native/libe_sqlite3.so",
+            "runtimes/osx-arm64/native/libe_sqlite3.dylib",
+            "runtimes/win-x64/native/e_sqlite3.dll"
+          )
+          if (($fallbackFiles -join ',') -ne ($expectedFallback -join ',')) {
+            throw "Expected RID fallback outputs '$($expectedFallback -join ', ')', got '$($fallbackFiles -join ', ')'"
+          }
+
+          # 4. CopyMode=None on net8.0
           $outNone = "work/out-none"
           dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj `
             -p:NativePackageId=$pkgId `
@@ -624,7 +696,7 @@ jobs:
           & $exePath $sqlVer --expect-aot
           if ($LASTEXITCODE -ne 0) { throw "NativeAOT binary execution failed" }
 
-      - name: Verify Windows .NET Framework layouts, MsDataSqlite net48, and RID filtering
+      - name: Verify Windows .NET Framework layouts, PlatformTarget=x86 reconciliation, MsDataSqlite net48, and RID filtering
         if: matrix.os == 'windows-2025-vs2026'
         shell: pwsh
         run: |
@@ -655,6 +727,17 @@ jobs:
           }
           & ".\$outAnyCpu\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net48 AnyCPU SmokeTest failed" }
+
+          # 1b. Regression: net48 Platform=AnyCPU + PlatformTarget=x86 + Prefer32Bit=false -> must resolve single Flat win-x86 DLL
+          $outPtX86 = "work/out-net48-pt-x86"
+          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:PlatformTarget=x86 -p:Prefer32Bit=false -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outPtX86
+          if ($LASTEXITCODE -ne 0) { throw "Build net48 PlatformTarget=x86 failed" }
+          $ptX86Files = @(Get-SqliteOutputs $outPtX86)
+          if ($ptX86Files.Count -ne 1 -or $ptX86Files[0] -ne "e_sqlite3.dll") {
+            throw "Expected single Flat e_sqlite3.dll for PlatformTarget=x86, got '$($ptX86Files -join ', ')'"
+          }
+          & ".\$outPtX86\SmokeTest.exe" $sqlVer
+          if ($LASTEXITCODE -ne 0) { throw "net48 PlatformTarget=x86 32-bit SmokeTest failed" }
 
           # 2. net48 AnyCPU + Layout=Runtimes
           $outNetFxRuntimes = "work/out-net48-runtimes"
@@ -738,7 +821,7 @@ jobs:
           & ".\$outRidLayout\SmokeTest.exe" $sqlVer
           if ($LASTEXITCODE -ne 0) { throw "net8.0 -r win-x64 SmokeTest failed" }
 
-      - name: Audit all packaged binaries, ABIs, exports, and 16KB Android alignment (Linux)
+      - name: Audit all packaged binaries, ABIs, NX stack, target symmetry, exports, and 16KB Android alignment (Linux)
         if: matrix.os == 'ubuntu-26.04'
         run: |
           set -euo pipefail
@@ -864,6 +947,13 @@ jobs:
             -p:NativePackageVersion="$pkg_ver" \
             -o "$PWD/work/wasm-pub"
 
+          # Regression check: e_sqlite3.a is a compile-time static archive and must NOT leak into publish output
+          if find "$PWD/work/wasm-pub" -name 'e_sqlite3.a' | grep -q .; then
+            echo "::error::Dead-weight static archive e_sqlite3.a was copied into WASM publish output"
+            find "$PWD/work/wasm-pub" -name 'e_sqlite3.a'
+            exit 1
+          fi
+
           main_js="$(find "$PWD/work/wasm-pub" -name main.mjs | head -n 1)"
           if [[ -z "$main_js" ]]; then
             echo "::error::Could not find main.mjs in WASM publish output"
@@ -893,11 +983,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
-      - name: Download NuGet package
+      - name: Download NuGet package and staged release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nuget-package
@@ -909,12 +1003,13 @@ jobs:
           unzip -q "dist/${PACKAGE_ID}.${{ needs.resolve-version.outputs.package_version }}.nupkg" 'runtimes/*' -d attest
           find attest/runtimes -type f | sort
 
-      - name: Generate GitHub Build Provenance Attestation (package, manifest, and every native binary)
+      - name: Generate GitHub Build Provenance Attestation (package, manifest, SQLite source archive, and every native binary)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/*.nupkg
             dist/manifest.json
+            dist/sqlite-amalgamation-*.zip
             attest/runtimes/**/*
 
       - name: Detect NuGet publishing method
@@ -952,7 +1047,7 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (with attested SQLite amalgamation source archive)
         if: needs.resolve-version.outputs.create_release == 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -961,18 +1056,39 @@ jobs:
           body: |
             Cross-platform native SQLite binaries (`e_sqlite3`) for **SQLite ${{ needs.resolve-version.outputs.sqlite_version }}**, compiled from the official `sqlite.org` amalgamation with one aligned set of compile options.
 
-            **Verifiable build**
-            - Upstream source cross-verified before compiling: archive SHA3-256 `${{ needs.resolve-version.outputs.source_sha3_256 }}`; check-in `${{ needs.resolve-version.outputs.source_id }}` confirmed by the sqlite.org download page, sqlite.org Fossil, the github.com/sqlite/sqlite mirror, and the committed lock file
+            **Verifiable build & self-contained source archive**
+            - Exact compilation source archived in this release: `${{ needs.resolve-version.outputs.source_archive_name }}` (SHA3-256 `${{ needs.resolve-version.outputs.source_sha3_256 }}`, SHA-256 `${{ needs.resolve-version.outputs.source_sha256 }}`)
+            - Check-in `${{ needs.resolve-version.outputs.source_id }}` confirmed across sqlite.org download metadata, sqlite.org Fossil, and the github.com/sqlite/sqlite mirror${{ needs.resolve-version.outputs.source_pinned == 'true' && ' (plus committed build/sqlite-source-lock.json)' || '' }}
             - Bit-for-bit reproducible: every binary was built twice on separate fresh runners and compared before packing
-            - SLSA provenance attestation for the `.nupkg`, `manifest.json`, and every native binary (Sigstore transparency log)
-            - `manifest.json` records per-file SHA-256, source evidence, toolchain versions, and runner images; build run: ${{ env.BUILD_URL }}
+            - SLSA v1 provenance attestation for the `.nupkg`, `manifest.json`, `${{ needs.resolve-version.outputs.source_archive_name }}`, and all 32 native binaries (Sigstore Rekor transparency log)
+            - `manifest.json` records per-file SHA-256, source evidence, exact toolchain versions, and runner images; CI run: ${{ env.BUILD_URL }}
 
             Verify this release yourself:
-            ```
-            python scripts/verify_release.py --version ${{ needs.resolve-version.outputs.package_version }}
+            ```bash
+            python scripts/verify_release.py --version ${{ needs.resolve-version.outputs.package_version }} --all-files
             gh attestation verify <file> --repo ${{ github.repository }}
             ```
           files: |
             dist/*.nupkg
             dist/SHA256SUMS.txt
             dist/manifest.json
+            dist/sqlite-amalgamation-*.zip
+
+      - name: Auto-pin newly released SQLite version in build/sqlite-source-lock.json
+        if: needs.resolve-version.outputs.create_release == 'true' && needs.resolve-version.outputs.source_pinned != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 scripts/verify_upstream_source.py \
+            --version "${{ needs.resolve-version.outputs.sqlite_version }}" \
+            --source-archive "dist/${{ needs.resolve-version.outputs.source_archive_name }}" \
+            --update-lock
+          if ! git diff --quiet build/sqlite-source-lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add build/sqlite-source-lock.json
+            git commit -m "chore: pin SQLite ${{ needs.resolve-version.outputs.sqlite_version }} in sqlite-source-lock.json [skip ci]"
+            git push origin main
+          fi

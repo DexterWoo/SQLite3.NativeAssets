@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-compile SQLite amalgamation into Android libe_sqlite3.so binaries via Android NDK."""
+"""Cross-compile SQLite amalgamation into Android shared libraries using Android NDK Clang."""
 
 from __future__ import annotations
 
@@ -24,21 +24,40 @@ from sqlite_upstream import (
     load_common_flags,
 )
 
+# Minimum API level 21 (Android 5.0) covers all supported .NET for Android / MAUI targets.
 ANDROID_API_LEVEL = 21
 
-ANDROID_TARGETS = {
+ANDROID_TARGETS: dict[str, str] = {
     "android-arm64": f"aarch64-linux-android{ANDROID_API_LEVEL}-clang",
     "android-arm": f"armv7a-linux-androideabi{ANDROID_API_LEVEL}-clang",
     "android-x64": f"x86_64-linux-android{ANDROID_API_LEVEL}-clang",
     "android-x86": f"i686-linux-android{ANDROID_API_LEVEL}-clang",
 }
 
+ANDROID_HARDENING_FLAGS: tuple[str, ...] = (
+    "-fvisibility=hidden",
+    '-DSQLITE_API=__attribute__((visibility("default")))',
+    "-fstack-protector-strong",
+    "-Wl,-Bsymbolic-functions",
+    "-Wl,-z,relro,-z,now",
+    "-Wl,-z,noexecstack",
+)
 
-def find_ndk_bin(ndk_root: Path | None) -> Path:
+
+def find_ndk_bin(ndk_root: Path | None, ndk_version: str = "") -> Path:
     candidates: list[Path] = []
     if ndk_root:
         candidates.append(ndk_root)
-    for var in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"):
+    if ndk_version.strip():
+        for sdk_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+            sdk_val = os.environ.get(sdk_var)
+            if sdk_val:
+                ndk_parent = Path(sdk_val) / "ndk"
+                if ndk_parent.is_dir():
+                    matches = sorted(p for p in ndk_parent.iterdir() if p.is_dir() and p.name.startswith(ndk_version.strip()))
+                    candidates.extend(reversed(matches))
+    # Prefer stable default ANDROID_NDK_HOME / ANDROID_NDK_ROOT before floating ANDROID_NDK_LATEST_HOME.
+    for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME", "ANDROID_NDK_LATEST_HOME"):
         val = os.environ.get(var)
         if val:
             candidates.append(Path(val))
@@ -56,7 +75,7 @@ def find_ndk_bin(ndk_root: Path | None) -> Path:
             return bin_dir
 
     raise RuntimeError(
-        "Android NDK toolchain not found. Set ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME."
+        "Android NDK toolchain not found. Set ANDROID_NDK_HOME (or pass --ndk-home / --ndk-version)."
     )
 
 
@@ -80,10 +99,12 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
-    parser.add_argument("--build-url", default="", help="CI run URL for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in buildinfo metadata")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Pre-verified SQLite amalgamation .zip")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument("--ndk-home", type=Path, default=None, help="Android NDK root path")
+    parser.add_argument("--ndk-version", default="", help="Optional Android NDK version prefix under ANDROID_HOME/ndk")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -91,10 +112,10 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    source = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir, archive_path=args.source_archive)
     sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
-    ndk_bin = find_ndk_bin(args.ndk_home)
+    ndk_bin = find_ndk_bin(args.ndk_home, args.ndk_version)
     strip_tool = ndk_bin / "llvm-strip"
     env = deterministic_env()
 
@@ -123,6 +144,7 @@ def main() -> int:
             "-shared",
             "-fPIC",
             f"-ffile-prefix-map={args.work_dir.resolve()}=.",
+            *ANDROID_HARDENING_FLAGS,
             *common_flags,
             "-Wl,-soname,libe_sqlite3.so",
             # Required for Android 15+ 16 KB page-size compatibility on Google Play.
@@ -151,7 +173,7 @@ def main() -> int:
             "ndk": ndk_revision(ndk_bin),
             "clang": tool_version([str(ndk_bin / ANDROID_TARGETS["android-arm64"]), "--version"]),
             "apiLevel": ANDROID_API_LEVEL,
-            "flags": common_flags,
+            "flags": [*ANDROID_HARDENING_FLAGS, *common_flags],
             "targets": ANDROID_TARGETS,
         },
         build_url=build_url,

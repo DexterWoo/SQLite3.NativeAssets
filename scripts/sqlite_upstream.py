@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helpers to query sqlite.org release metadata, download archives, and verify SHA3-256."""
+"""Shared helper for querying sqlite.org download metadata, verifying hashes, and checking NuGet."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -20,15 +21,16 @@ from typing import Dict, Optional
 
 DOWNLOAD_PAGE_URL = "https://sqlite.org/download.html"
 CHRONOLOGY_URL = "https://sqlite.org/chronology.html"
-USER_AGENT = "SQLite3.NativeAssets-Builder/1.0 (+https://github.com/DexterWoo/SQLite3.NativeAssets)"
+USER_AGENT = "SQLite3.NativeAssets-Builder/1.1 (+https://github.com/DexterWoo/SQLite3.NativeAssets)"
 
-SOURCE_LOCK_FILE = Path(__file__).resolve().parent.parent / "build" / "sqlite-source-lock.json"
-# Optional externally verified expectations (exported by the CI cross-verification job).
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SOURCE_LOCK_FILE = REPO_ROOT / "build" / "sqlite-source-lock.json"
 ENV_EXPECTED_SHA3 = "SQLITE_EXPECTED_SHA3_256"
 ENV_EXPECTED_SOURCE_ID = "SQLITE_EXPECTED_SOURCE_ID"
-
-_SOURCE_ID_RE = re.compile(r'#define\s+SQLITE_SOURCE_ID\s+"([^"]+)"')
-_CHECKIN_RE = re.compile(r"\b([0-9a-f]{64})\b")
+ENV_EXPECTED_URL = "SQLITE_EXPECTED_URL"
+ENV_SOURCE_ARCHIVE = "SQLITE_SOURCE_ARCHIVE"
+_SOURCE_ID_RE = re.compile(r'^\s*#define\s+SQLITE_SOURCE_ID\s+"([^"]+)"')
+_CHECKIN_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,23 @@ class ProductEntry:
         return self.relative_url.rsplit("/", 1)[-1]
 
 
-def http_get_bytes(url: str, timeout: int = 60, retries: int = 3) -> bytes:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def sha3_256_file(path: Path) -> str:
+    h = hashlib.sha3_256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def http_get_bytes(url: str, retries: int = 4, timeout: int = 60) -> bytes:
     last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -66,7 +84,7 @@ def http_get_bytes(url: str, timeout: int = 60, retries: int = 3) -> bytes:
     raise last_err
 
 
-def http_download(url: str, dest: Path, timeout: int = 120, retries: int = 3) -> Path:
+def http_download(url: str, dest: Path, retries: int = 4, timeout: int = 120) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     last_err: Optional[Exception] = None
@@ -183,6 +201,17 @@ def find_product(
     if filename in items and items[filename].version == version:
         return items[filename]
 
+    # Check committed lock file before probing sqlite.org by year
+    lock = load_source_lock().get(version, {})
+    if lock.get("url") and lock["url"].endswith(f"/{filename}"):
+        rel_url = lock["url"].removeprefix("https://sqlite.org/").lstrip("/")
+        return ProductEntry(
+            version=version,
+            relative_url=rel_url,
+            size=int(lock.get("size", 0)),
+            sha3_256=str(lock.get("sha3_256", "")).lower(),
+        )
+
     # Fallback for historical releases no longer listed on download.html.
     year = resolve_release_year(version)
     candidate_years = [year, year - 1, year + 1]
@@ -202,13 +231,8 @@ def find_product(
 
 def verify_sha3_256(path: Path, expected_hex: str) -> None:
     if not expected_hex:
-        print(f"[warn] No official SHA3-256 hash available for {path.name}; skipping hash check.")
-        return
-    h = hashlib.sha3_256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 256), b""):
-            h.update(chunk)
-    actual = h.hexdigest().lower()
+        raise RuntimeError(f"Refusing to accept {path.name} without an expected SHA3-256 digest.")
+    actual = sha3_256_file(path)
     if actual != expected_hex.lower():
         raise RuntimeError(
             f"SHA3-256 mismatch for {path.name}: expected {expected_hex}, got {actual}"
@@ -225,8 +249,6 @@ def download_and_verify(entry: ProductEntry, cache_dir: Path) -> Path:
                 return dest
             except RuntimeError:
                 dest.unlink()
-        elif entry.size == 0 or dest.stat().st_size == entry.size:
-            return dest
 
     print(f"[download] {entry.url}")
     http_download(entry.url, dest)
@@ -255,8 +277,11 @@ class AmalgamationSource:
 
     version: str
     sqlite3_c: Path
+    archive_path: Path
+    filename: str
     url: str
     size: int
+    sha256: str
     sha3_256: str
     source_id: str
     pinned: bool
@@ -268,8 +293,10 @@ class AmalgamationSource:
     def to_dict(self) -> dict:
         return {
             "version": self.version,
+            "filename": self.filename,
             "url": self.url,
             "size": self.size,
+            "sha256": self.sha256,
             "sha3_256": self.sha3_256,
             "sourceId": self.source_id,
             "checkin": self.checkin,
@@ -305,23 +332,60 @@ def _require_equal(label: str, actual: str, expected: str, origin: str) -> None:
         raise RuntimeError(f"{label} mismatch vs {origin}: expected '{expected}', got '{actual}'")
 
 
-def download_amalgamation_info(version: str, work_dir: Path) -> AmalgamationSource:
-    """Download the amalgamation and enforce every available expectation (live page, lock file, CI env)."""
-    products = fetch_download_products()
-    entry = find_product("sqlite-amalgamation", version, ".zip", products=products)
+def download_amalgamation_info(
+    version: str,
+    work_dir: Path,
+    archive_path: Optional[Path] = None,
+) -> AmalgamationSource:
+    """Resolve and verify the amalgamation (from a pre-verified local archive or sqlite.org)."""
     lock = load_source_lock().get(version, {})
-    env_sha3 = os.environ.get(ENV_EXPECTED_SHA3, "").strip()
+    env_sha3 = os.environ.get(ENV_EXPECTED_SHA3, "").strip().lower()
     env_source_id = os.environ.get(ENV_EXPECTED_SOURCE_ID, "").strip()
+    env_url = os.environ.get(ENV_EXPECTED_URL, "").strip()
+    env_archive = os.environ.get(ENV_SOURCE_ARCHIVE, "").strip()
 
-    # Historical releases are no longer listed on download.html; then the pinned/verified hash is authoritative.
-    trusted_sha3 = entry.sha3_256 or lock.get("sha3_256", "") or env_sha3
-    if not trusted_sha3:
-        raise RuntimeError(f"No trusted SHA3-256 available for SQLite {version} amalgamation")
-    _require_equal("Amalgamation SHA3-256", trusted_sha3, lock.get("sha3_256", ""), "build/sqlite-source-lock.json")
-    _require_equal("Amalgamation SHA3-256", trusted_sha3, env_sha3, ENV_EXPECTED_SHA3)
-    entry = ProductEntry(entry.version, entry.relative_url, entry.size, trusted_sha3.lower())
+    supplied_archive = archive_path or (Path(env_archive) if env_archive else None)
+    expected_filename = f"sqlite-amalgamation-{version_to_code(version)}.zip"
 
-    archive = download_and_verify(entry, work_dir / "downloads")
+    if supplied_archive is not None:
+        if not supplied_archive.is_file():
+            raise RuntimeError(f"Supplied SQLite source archive does not exist: {supplied_archive}")
+        trusted_sha3 = env_sha3 or str(lock.get("sha3_256", "")).lower()
+        source_url = env_url or str(lock.get("url", "")).strip()
+        if not trusted_sha3 or not source_url:
+            entry = find_product("sqlite-amalgamation", version, ".zip")
+            trusted_sha3 = trusted_sha3 or entry.sha3_256
+            source_url = source_url or entry.url
+        if not trusted_sha3:
+            raise RuntimeError(f"No trusted SHA3-256 available for SQLite {version} amalgamation")
+
+        _require_equal("Amalgamation SHA3-256", trusted_sha3, lock.get("sha3_256", ""), "build/sqlite-source-lock.json")
+        _require_equal("Amalgamation SHA3-256", trusted_sha3, env_sha3, ENV_EXPECTED_SHA3)
+        verify_sha3_256(supplied_archive, trusted_sha3)
+
+        downloads_dir = work_dir / "downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        archive = downloads_dir / expected_filename
+        if supplied_archive.resolve() != archive.resolve():
+            shutil.copy2(supplied_archive, archive)
+        final_sha3 = trusted_sha3.lower()
+    else:
+        products = fetch_download_products()
+        entry = find_product("sqlite-amalgamation", version, ".zip", products=products)
+        # Historical releases are no longer listed on download.html; then the pinned/verified hash is authoritative.
+        trusted_sha3 = entry.sha3_256 or str(lock.get("sha3_256", "")).lower() or env_sha3
+        if not trusted_sha3:
+            raise RuntimeError(
+                f"No trusted SHA3-256 available for SQLite {version} amalgamation "
+                f"(pass {ENV_EXPECTED_SHA3} or pin in build/sqlite-source-lock.json)"
+            )
+        _require_equal("Amalgamation SHA3-256", trusted_sha3, lock.get("sha3_256", ""), "build/sqlite-source-lock.json")
+        _require_equal("Amalgamation SHA3-256", trusted_sha3, env_sha3, ENV_EXPECTED_SHA3)
+        entry = ProductEntry(entry.version, entry.relative_url, entry.size, trusted_sha3.lower())
+        archive = download_and_verify(entry, work_dir / "downloads")
+        source_url = env_url or entry.url
+        final_sha3 = entry.sha3_256
+
     extract_dir = work_dir / "src" / f"sqlite-amalgamation-{version_to_code(version)}"
     sqlite3_c = extract_dir / "sqlite3.c"
     if not sqlite3_c.exists():
@@ -338,9 +402,12 @@ def download_amalgamation_info(version: str, work_dir: Path) -> AmalgamationSour
     return AmalgamationSource(
         version=version,
         sqlite3_c=sqlite3_c,
-        url=entry.url,
+        archive_path=archive,
+        filename=expected_filename,
+        url=source_url,
         size=archive.stat().st_size,
-        sha3_256=entry.sha3_256,
+        sha256=sha256_file(archive),
+        sha3_256=final_sha3,
         source_id=source_id,
         pinned=bool(lock),
     )
@@ -348,6 +415,20 @@ def download_amalgamation_info(version: str, work_dir: Path) -> AmalgamationSour
 
 def download_amalgamation(version: str, work_dir: Path) -> Path:
     return download_amalgamation_info(version, work_dir).sqlite3_c
+
+
+def check_nuget_exists(package_id: str, version: str) -> bool:
+    url = f"https://api.nuget.org/v3-flatcontainer/{package_id.lower()}/index.json"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+    versions = {str(v).lower() for v in data.get("versions", [])}
+    return version.strip().lower() in versions
 
 
 def main() -> int:
@@ -361,52 +442,46 @@ def main() -> int:
     p_check = sub.add_parser("check-nuget", help="Check whether a version already exists on NuGet.org")
     p_check.add_argument("--package-id", required=True)
     p_check.add_argument("--version", required=True)
+    p_check.add_argument("--github-output", type=Path, default=None)
 
     args = parser.parse_args()
-
     if args.cmd == "latest":
         products = fetch_download_products()
-        version = get_latest_version(products)
-        code = version_to_code(version)
-        payload = {
-            "version": version,
-            "code": code,
-            "products": {
-                k: {
-                    "url": v.url,
-                    "size": v.size,
-                    "sha3_256": v.sha3_256,
-                }
-                for k, v in sorted(products.items())
-            },
-        }
+        ver = get_latest_version(products)
+        entry = find_product("sqlite-amalgamation", ver, ".zip", products=products)
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "version": ver,
+                        "url": entry.url,
+                        "size": entry.size,
+                        "sha3_256": entry.sha3_256,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(ver)
         if args.github_output:
             with args.github_output.open("a", encoding="utf-8") as f:
-                f.write(f"version={version}\n")
-                f.write(f"code={code}\n")
-        if args.as_json:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(version)
+                f.write(f"version={ver}\n")
+                f.write(f"amalgamation_url={entry.url}\n")
+                f.write(f"amalgamation_sha3_256={entry.sha3_256}\n")
         return 0
 
     if args.cmd == "check-nuget":
-        pkg_lower = args.package_id.lower()
-        url = f"https://api.nuget.org/v3-flatcontainer/{pkg_lower}/index.json"
-        try:
-            data = json.loads(http_get_bytes(url).decode("utf-8"))
-            versions = data.get("versions", [])
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                versions = []
-            else:
-                raise
-        exists = args.version in versions
-        print(json.dumps({"package_id": args.package_id, "version": args.version, "exists": exists}))
-        gh_out = os.environ.get("GITHUB_OUTPUT")
-        if gh_out:
-            with open(gh_out, "a", encoding="utf-8") as f:
-                f.write(f"exists={'true' if exists else 'false'}\n")
+        exists = check_nuget_exists(args.package_id, args.version)
+        val = "true" if exists else "false"
+        print(f"exists={val}")
+        if args.github_output:
+            with args.github_output.open("a", encoding="utf-8") as f:
+                f.write(f"exists={val}\n")
+        # Also write to GITHUB_OUTPUT env var if invoked inside GitHub Actions without --github-output
+        gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+        if gh_out and not args.github_output:
+            with Path(gh_out).open("a", encoding="utf-8") as f:
+                f.write(f"exists={val}\n")
         return 0
 
     return 1

@@ -34,13 +34,22 @@ LINUX_TARGETS: dict[str, tuple[str, list[str]]] = {
     "linux-riscv64": ("riscv64-linux-gnu.2.27", ["-lpthread", "-ldl", "-lm"]),
     "linux-s390x": ("s390x-linux-gnu.2.17", ["-lpthread", "-ldl", "-lm"]),
     "linux-ppc64le": ("powerpc64le-linux-gnu.2.19", ["-lpthread", "-ldl", "-lm"]),
-    "linux-mips64": ("mips64-linux-gnuabi64.2.17", ["-lpthread", "-ldl", "-lm"]),
+    # .NET RID 'linux-mips64' targets little-endian MIPS64 (Loongson 3A / Debian mips64el, ELFDATA2LSB).
+    "linux-mips64": ("mips64el-linux-gnuabi64.2.17", ["-lpthread", "-ldl", "-lm"]),
     "linux-musl-x64": ("x86_64-linux-musl", ["-lm"]),
     "linux-musl-arm64": ("aarch64-linux-musl", ["-lm"]),
     "linux-musl-arm": ("arm-linux-musleabihf", ["-lm"]),
     "linux-musl-riscv64": ("riscv64-linux-musl", ["-lm"]),
     "linux-musl-s390x": ("s390x-linux-musl", ["-lm"]),
 }
+
+ELF_HARDENING_FLAGS: tuple[str, ...] = (
+    "-fvisibility=hidden",
+    '-DSQLITE_API=__attribute__((visibility("default")))',
+    "-Wl,-Bsymbolic-functions",
+    "-Wl,-z,relro,-z,now",
+    "-Wl,-z,noexecstack",
+)
 
 
 def validate_elf(path: Path) -> None:
@@ -92,6 +101,7 @@ def build_one(
         "-fPIC",
         "-s",
         f"-ffile-prefix-map={work_dir.resolve()}=.",
+        *ELF_HARDENING_FLAGS,
         *common_flags,
         "-Wl,-soname,libe_sqlite3.so",
         str(sqlite3_c),
@@ -111,7 +121,8 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
-    parser.add_argument("--build-url", default="", help="CI run URL for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in buildinfo metadata")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Pre-verified SQLite amalgamation .zip")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument(
@@ -131,7 +142,7 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    source = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir, archive_path=args.source_archive)
     sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
 
@@ -176,7 +187,7 @@ def main() -> int:
         toolchain={
             "compiler": "zig cc",
             "zig": tool_version([args.zig, "version"]),
-            "flags": common_flags,
+            "flags": [*ELF_HARDENING_FLAGS, *common_flags],
             "targets": {rid: LINUX_TARGETS[rid][0] for rid in selected},
         },
         build_url=build_url,

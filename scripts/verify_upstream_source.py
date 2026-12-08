@@ -2,7 +2,7 @@
 """Cross-verify an upstream SQLite amalgamation against independent sources before it is compiled.
 
 Sources that must agree:
-  1. sqlite.org download page   -> archive URL, size, SHA3-256
+  1. sqlite.org download page   -> archive URL, size, SHA3-256 (or pinned lockfile for historical releases)
   2. The archive itself         -> SQLITE_VERSION / SQLITE_SOURCE_ID (Fossil check-in hash)
   3. sqlite.org Fossil repo     -> check-in tagged ``version-X.Y.Z`` (public RSS feed)
   4. github.com/sqlite/sqlite   -> ``manifest.uuid`` at tag ``version-X.Y.Z`` (official Git mirror)
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 import tempfile
 import urllib.parse
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from sqlite_upstream import (
     SOURCE_LOCK_FILE,
+    AmalgamationSource,
     checkin_from_source_id,
     download_amalgamation_info,
     get_latest_version,
@@ -56,15 +58,20 @@ def github_mirror_checkin(version: str) -> str:
     return match.group(1)
 
 
-def cross_verify(version: str, work_dir: Path) -> dict:
-    """Run every independent check and return a JSON-serializable evidence record (raises on disagreement)."""
-    source = download_amalgamation_info(version, work_dir)
+def cross_verify(
+    version: str,
+    work_dir: Path,
+    archive_path: Path | None = None,
+) -> tuple[dict, AmalgamationSource]:
+    """Run every independent check and return (evidence_dict, AmalgamationSource)."""
+    source = download_amalgamation_info(version, work_dir, archive_path=archive_path)
     checkin = checkin_from_source_id(source.source_id)
     fossil = fossil_checkin(version)
     mirror = github_mirror_checkin(version)
 
     checks = {
-        "sqlite.org download page (SHA3-256)": source.sha3_256,
+        "sqlite.org amalgamation (SHA3-256)": source.sha3_256,
+        "sqlite.org amalgamation (SHA-256)": source.sha256,
         "amalgamation SQLITE_SOURCE_ID check-in": checkin,
         "sqlite.org Fossil tag check-in": fossil,
         "github.com/sqlite/sqlite manifest.uuid": mirror,
@@ -76,7 +83,7 @@ def cross_verify(version: str, work_dir: Path) -> dict:
             f"fossil={fossil}, github-mirror={mirror}"
         )
 
-    return {
+    record = {
         **source.to_dict(),
         "verifiedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "evidence": {
@@ -87,16 +94,19 @@ def cross_verify(version: str, work_dir: Path) -> dict:
         },
         "checks": checks,
     }
+    return record, source
 
 
 def update_lock(record: dict, path: Path = SOURCE_LOCK_FILE) -> None:
     data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"versions": {}}
-    data.setdefault("versions", {})[record["version"]] = {
+    entry = {
         "url": record["url"],
         "size": record["size"],
+        "sha256": record["sha256"],
         "sha3_256": record["sha3_256"],
         "sourceId": record["sourceId"],
     }
+    data.setdefault("versions", {})[record["version"]] = entry
     data["versions"] = dict(
         sorted(data["versions"].items(), key=lambda kv: tuple(int(x) for x in kv[0].split(".")), reverse=True)
     )
@@ -107,6 +117,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Cross-verify an upstream SQLite amalgamation against independent sources.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest from sqlite.org)")
     parser.add_argument("--work-dir", type=Path, default=None, help="Download directory (default: temporary)")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Existing amalgamation .zip to verify")
+    parser.add_argument("--archive-out", type=Path, default=None, help="Directory to export the verified amalgamation .zip")
     parser.add_argument("--json-out", type=Path, default=None, help="Write the evidence record to this JSON file")
     parser.add_argument("--github-output", type=Path, default=None, help="Append source_* outputs for GitHub Actions")
     parser.add_argument("--update-lock", action="store_true", help="Pin the verified result in build/sqlite-source-lock.json")
@@ -118,7 +130,12 @@ def main() -> int:
         raise RuntimeError(f"SQLite {version} is not pinned in {SOURCE_LOCK_FILE}")
 
     with tempfile.TemporaryDirectory(prefix="sqlite_xverify_") as tmp:
-        record = cross_verify(version, args.work_dir or Path(tmp))
+        record, source = cross_verify(version, args.work_dir or Path(tmp), archive_path=args.source_archive)
+        if args.archive_out:
+            args.archive_out.mkdir(parents=True, exist_ok=True)
+            exported_zip = args.archive_out / source.filename
+            shutil.copy2(source.archive_path, exported_zip)
+            print(f"[ok] Exported verified source archive -> {exported_zip} ({exported_zip.stat().st_size:,} bytes)")
 
     for name, value in record["checks"].items():
         print(f"[ok] {name:<42} {value}")
@@ -133,10 +150,12 @@ def main() -> int:
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as f:
             f.write(f"source_url={record['url']}\n")
+            f.write(f"source_sha256={record['sha256']}\n")
             f.write(f"source_sha3_256={record['sha3_256']}\n")
             f.write(f"source_id={record['sourceId']}\n")
             f.write(f"source_checkin={record['checkin']}\n")
             f.write(f"source_pinned={'true' if record['pinned'] else 'false'}\n")
+            f.write(f"source_archive_name={record['filename']}\n")
     return 0
 
 

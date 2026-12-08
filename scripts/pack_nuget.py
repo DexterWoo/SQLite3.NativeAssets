@@ -73,6 +73,14 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha3_256_file(path: Path) -> str:
+    h = hashlib.sha3_256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def validate_native_binary(path: Path) -> None:
     size = path.stat().st_size
     if size < 1024:
@@ -106,7 +114,7 @@ def resolve_commit_sha(cli_commit: str, repo_root: Path) -> str:
     return ""
 
 
-def build_nuget_readme(src_readme: Path, pkg_version: str) -> str:
+def build_nuget_readme(src_readme: Path, pkg_version: str, sqlite_version: str) -> str:
     content = src_readme.read_text(encoding="utf-8")
     # Strip GitHub badge strip between <!-- badges:start --> and <!-- badges:end -->
     content = re.sub(
@@ -116,14 +124,24 @@ def build_nuget_readme(src_readme: Path, pkg_version: str) -> str:
         flags=re.DOTALL,
     )
     content = re.sub(r"\n{3,}", "\n\n", content)
+    pkg_lower = pkg_version.lower()
     content = content.replace(
         'Include="SQLite3.NativeAssets" Version="3.*"',
         f'Include="SQLite3.NativeAssets" Version="{pkg_version}"',
     )
     content = content.replace(
+        "sqlite3.nativeassets/<version>/sqlite3.nativeassets.<version>.nupkg",
+        f"sqlite3.nativeassets/{pkg_lower}/sqlite3.nativeassets.{pkg_lower}.nupkg",
+    )
+    content = content.replace(
         "SQLite3.NativeAssets.<version>.nupkg",
         f"SQLite3.NativeAssets.{pkg_version}.nupkg",
     )
+    content = content.replace("--version <sqlite-version>", f"--version {sqlite_version}")
+    content = content.replace("--version <version>", f"--version {pkg_version}")
+
+    if "<version>" in content or "<sqlite-version>" in content:
+        raise RuntimeError("Unreplaced <version> or <sqlite-version> placeholder remained in NuGet README.md")
 
     relative_links = re.findall(r"\[[^\]]+\]\((LICENSE|build/common-flags\.txt)\)", content)
     if relative_links:
@@ -136,7 +154,7 @@ def build_nuget_readme(src_readme: Path, pkg_version: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Assemble and pack the NuGet package.")
     parser.add_argument("--package-id", default="SQLite3.NativeAssets")
-    parser.add_argument("--sqlite-version", required=True, help="Upstream SQLite version, e.g. 3.54.1")
+    parser.add_argument("--sqlite-version", required=True, help="Upstream SQLite version, e.g. 3.55.0")
     parser.add_argument("--package-version", default="", help="NuGet version (defaults to --sqlite-version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for repository provenance")
     parser.add_argument("--build-url", default="", help="CI run URL recorded in manifest.json")
@@ -145,6 +163,12 @@ def main() -> int:
         type=Path,
         default=None,
         help="JSON evidence record from verify_upstream_source.py (embedded in manifest.json)",
+    )
+    parser.add_argument(
+        "--source-archive",
+        type=Path,
+        default=None,
+        help="Verified upstream sqlite-amalgamation-*.zip to stage alongside release outputs",
     )
     parser.add_argument(
         "--reproducible",
@@ -192,7 +216,7 @@ def main() -> int:
 
     # Copy license & generate NuGet-tailored README (NuGet requires a file extension for license)
     shutil.copy2(repo_root / "LICENSE", args.staging / "LICENSE.txt")
-    nuget_readme = build_nuget_readme(repo_root / "README.md", pkg_version)
+    nuget_readme = build_nuget_readme(repo_root / "README.md", pkg_version, args.sqlite_version)
     (args.staging / "README.md").write_text(nuget_readme, encoding="utf-8")
 
     # Empty placeholder markers for net471 and netstandard2.0
@@ -205,7 +229,7 @@ def main() -> int:
     pkg_templates = repo_root / "build" / "package"
     shutil.copytree(pkg_templates / "buildCommon", args.staging / "buildCommon")
 
-    # Copy MSBuild targets for net471 and netstandard2.0
+    # Copy MSBuild targets symmetrically into BOTH build/ and buildTransitive/ for net471 and netstandard2.0
     for kind in ("build", "buildTransitive"):
         for tfm in ("net471", "netstandard2.0"):
             src_dir = pkg_templates / kind / tfm
@@ -218,16 +242,20 @@ def main() -> int:
                 if src_file.exists():
                     shutil.copy2(src_file, dst_dir / f"{pkg_id}{ext}")
 
-    # Copy browser-wasm targets only for TFMs that have built native assets
+    # Copy browser-wasm targets symmetrically into BOTH build/<tfm>/ and buildTransitive/<tfm>/
+    # so direct PackageReference consumers are never shadowed by build/netstandard2.0/.
     wasm_root = args.staging / "runtimes" / "browser-wasm" / "nativeassets"
     if wasm_root.is_dir():
         for tfm_dir in sorted(p for p in wasm_root.iterdir() if p.is_dir()):
             tfm = tfm_dir.name
-            src_target = pkg_templates / "buildTransitive" / tfm / "SQLite3.NativeAssets.targets"
-            if src_target.exists():
-                dst_dir = args.staging / "buildTransitive" / tfm
-                dst_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_target, dst_dir / f"{pkg_id}.targets")
+            for kind in ("build", "buildTransitive"):
+                src_target = pkg_templates / kind / tfm / "SQLite3.NativeAssets.targets"
+                if not src_target.exists():
+                    src_target = pkg_templates / "buildTransitive" / tfm / "SQLite3.NativeAssets.targets"
+                if src_target.exists():
+                    dst_dir = args.staging / kind / tfm
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_target, dst_dir / f"{pkg_id}.targets")
 
     # Build explicit <file> entries to avoid wildcard path doubling across platforms/NuGet versions
     file_entries: list[str] = [
@@ -344,7 +372,27 @@ def main() -> int:
         (tc.get("buildUrl", "") for tc in toolchains.values() if tc.get("buildUrl")), ""
     )
 
-    manifest = {
+    source_archive_entry: dict | None = None
+    if args.source_archive:
+        if not args.source_archive.is_file():
+            raise RuntimeError(f"Source archive not found: {args.source_archive}")
+        staged_src_zip = args.output / args.source_archive.name
+        if args.source_archive.resolve() != staged_src_zip.resolve():
+            shutil.copy2(args.source_archive, staged_src_zip)
+        src_sha3 = sha3_256_file(staged_src_zip)
+        expected_sha3 = str(source_evidence.get("sha3_256", "")).strip().lower()
+        if expected_sha3 and src_sha3 != expected_sha3:
+            raise RuntimeError(
+                f"Source archive SHA3-256 mismatch vs source evidence: expected {expected_sha3}, got {src_sha3}"
+            )
+        source_archive_entry = {
+            "name": staged_src_zip.name,
+            "size": staged_src_zip.stat().st_size,
+            "sha256": sha256_file(staged_src_zip),
+            "sha3_256": src_sha3,
+        }
+
+    manifest: dict = {
         "packageId": pkg_id,
         "packageVersion": pkg_version,
         "sqliteVersion": args.sqlite_version,
@@ -361,8 +409,13 @@ def main() -> int:
         },
         "toolchains": toolchains,
     }
+    if source_archive_entry is not None:
+        manifest["sourceArchive"] = source_archive_entry
+
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     sums = [f"{manifest['nupkg']['sha256']}  {nupkg.name}"]
+    if source_archive_entry is not None:
+        sums.append(f"{source_archive_entry['sha256']}  {source_archive_entry['name']}")
     sums += [f"{e['sha256']}  {e['path']}" for e in native_entries]
     (args.output / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 

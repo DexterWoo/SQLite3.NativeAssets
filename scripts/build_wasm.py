@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Build SQLite amalgamation into browser-wasm e_sqlite3.a using the .NET wasm-tools Emscripten pack."""
+"""Compile SQLite amalgamation into browser-wasm static archives (.a) using .NET's Emscripten workload pack."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from build_metadata import deterministic_env, resolve_build_url, resolve_short_commit, tool_version, write_buildinfo
+from build_metadata import (
+    deterministic_env,
+    resolve_build_url,
+    resolve_short_commit,
+    tool_version,
+    write_buildinfo,
+    write_wasm_provenance_c,
+)
 from sqlite_upstream import (
     download_amalgamation_info,
     get_latest_version,
@@ -18,65 +26,62 @@ from sqlite_upstream import (
 )
 
 
-def find_dotnet_packs_roots() -> list[Path]:
+def _dotnet_roots() -> list[Path]:
     roots: list[Path] = []
-    dotnet_root = os.environ.get("DOTNET_ROOT")
-    if dotnet_root:
-        roots.append(Path(dotnet_root) / "packs")
+    for var in ("DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"):
+        val = os.environ.get(var)
+        if val:
+            roots.append(Path(val))
     dotnet_exe = shutil.which("dotnet")
     if dotnet_exe:
-        roots.append(Path(dotnet_exe).resolve().parent / "packs")
-    roots.extend(
-        [
-            Path.home() / ".dotnet" / "packs",
-            Path("/usr/share/dotnet/packs"),
-            Path("/usr/local/share/dotnet/packs"),
-        ]
-    )
+        roots.append(Path(dotnet_exe).resolve().parent)
+    roots.extend([Path("/usr/share/dotnet"), Path("/usr/local/share/dotnet"), Path.home() / ".dotnet"])
     seen: set[Path] = set()
     unique: list[Path] = []
     for r in roots:
-        if r.is_dir():
-            resolved = r.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                unique.append(resolved)
+        if r.is_dir() and r not in seen:
+            seen.add(r)
+            unique.append(r)
     return unique
 
 
 def _find_bundled_node(packs_root: Path, major: str) -> str:
-    node_packs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Node.*"), reverse=True)
-    # Prefer Node bundled for the matching .NET major version, then any bundled Node, then PATH.
-    for prefer_matching in (True, False):
-        for node_pack in node_packs:
-            for vdir in sorted([p for p in node_pack.iterdir() if p.is_dir()], key=lambda p: p.name, reverse=True):
-                if prefer_matching and not vdir.name.startswith(f"{major}."):
-                    continue
-                for candidate in vdir.rglob("node"):
-                    if candidate.is_file() and os.access(candidate, os.X_OK):
-                        return str(candidate)
-    return shutil.which("node") or ""
+    for node_pack in sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Node.*"), reverse=True):
+        for ver_dir in sorted((p for p in node_pack.iterdir() if p.is_dir()), reverse=True):
+            if not ver_dir.name.startswith(f"{major}."):
+                continue
+            for cand in ver_dir.rglob("node"):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return cand.as_posix()
+            for cand in ver_dir.rglob("node.exe"):
+                if cand.is_file():
+                    return cand.as_posix()
+    sys_node = shutil.which("node")
+    if sys_node:
+        return Path(sys_node).as_posix()
+    raise RuntimeError("Node.js executable not found in Emscripten workload pack or PATH")
 
 
 def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict[str, str], str]:
-    major = tfm.replace("net", "").split(".")[0]
-    sdk_dir: Path | None = None
-    pack_version: str | None = None
-    packs_root_used: Path | None = None
+    m = re.match(r"^net(\d+)\.\d+$", tfm.strip())
+    if not m:
+        raise ValueError(f"Expected TFM like net8.0 / net9.0 / net10.0, got '{tfm}'")
+    major = m.group(1)
 
-    for packs_root in find_dotnet_packs_roots():
-        for pack in sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.*"), reverse=True):
-            ver_dirs = sorted(
-                [p for p in pack.iterdir() if p.is_dir() and p.name.startswith(f"{major}.")],
-                key=lambda p: p.name,
-                reverse=True,
-            )
-            for vdir in ver_dirs:
-                candidate = vdir / "tools"
-                if (candidate / "emscripten" / "emcc").exists() or (candidate / "emscripten" / "emcc.py").exists():
-                    sdk_dir = candidate
-                    pack_version = vdir.name
-                    packs_root_used = packs_root
+    sdk_dir: Path | None = None
+    packs_root_used: Path | None = None
+    pack_version = ""
+
+    for root in _dotnet_roots():
+        packs = root / "packs"
+        if not packs.is_dir():
+            continue
+        for pack in sorted(packs.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.*"), reverse=True):
+            for ver_dir in sorted((p for p in pack.iterdir() if p.is_dir()), reverse=True):
+                if ver_dir.name.startswith(f"{major}.") and (ver_dir / "tools" / "emscripten").is_dir():
+                    sdk_dir = ver_dir / "tools"
+                    packs_root_used = packs
+                    pack_version = f"{pack.name}/{ver_dir.name}"
                     break
             if sdk_dir:
                 break
@@ -129,26 +134,32 @@ def resolve_emscripten_tools(tfm: str, work_dir: Path) -> tuple[Path, Path, dict
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build browser-wasm e_sqlite3.a via .NET Emscripten pack.")
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
-    parser.add_argument("--tfm", required=True, help="Target framework, e.g. net8.0, net9.0, net10.0")
-    parser.add_argument("--commit", default="", help="Git commit SHA recorded in build info")
+    parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
+    parser.add_argument("--tfm", required=True, help="Target framework, e.g. net8.0, net9.0, net10.0, net11.0")
+    parser.add_argument("--commit", default="", help="Git commit SHA recorded in provenance and build info")
     parser.add_argument("--build-url", default="", help="CI run URL recorded in build info")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Pre-verified SQLite amalgamation .zip")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     version = args.version or get_latest_version()
-    source = download_amalgamation_info(version, args.work_dir)
+    package_version = args.package_version or version
+    commit = resolve_short_commit(args.commit, repo_root)
+    build_url = resolve_build_url(args.build_url)
+    source = download_amalgamation_info(version, args.work_dir, archive_path=args.source_archive)
     sqlite3_c = source.sqlite3_c
 
     common_flags = [
         f for f in load_common_flags(repo_root) if not f.startswith("-DSQLITE_THREADSAFE=")
     ]
+    prefix_map = f"-ffile-prefix-map={args.work_dir.resolve()}=."
     wasm_flags = [
         *common_flags,
         "-DSQLITE_THREADSAFE=0",
         "-DSQLITE_OMIT_LOAD_EXTENSION=1",
-        f"-ffile-prefix-map={args.work_dir.resolve()}=.",
+        prefix_map,
     ]
 
     emcc, emar, env, pack_version = resolve_emscripten_tools(args.tfm, args.work_dir)
@@ -156,6 +167,18 @@ def main() -> int:
     obj_dir = args.work_dir / "obj" / f"browser-wasm-{args.tfm}"
     obj_dir.mkdir(parents=True, exist_ok=True)
     obj_file = obj_dir / "sqlite3.o"
+    prov_obj = obj_dir / "provenance.o"
+
+    provenance_c = write_wasm_provenance_c(
+        args.work_dir / "provenance" / f"browser-wasm-{args.tfm}" / "provenance.c",
+        sqlite_version=version,
+        package_version=package_version,
+        commit=commit,
+        rid=f"browser-wasm/{args.tfm}",
+        source_url=source.url,
+        build_url=build_url,
+        source_sha3_256=source.sha3_256,
+    )
 
     out_dir = args.output / "runtimes" / "browser-wasm" / "nativeassets" / args.tfm
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -170,7 +193,13 @@ def main() -> int:
         env=env,
     )
     subprocess.run(
-        [str(emar), "rcs", str(out_a), str(obj_file)],
+        [str(emcc), "-c", "-O2", prefix_map, str(provenance_c), "-o", str(prov_obj)],
+        check=True,
+        env=env,
+    )
+    # Pass 'rcsD' explicitly to enforce deterministic zeroed mtime/uid/gid headers in llvm-ar.
+    subprocess.run(
+        [str(emar), "rcsD", str(out_a), str(obj_file), str(prov_obj)],
         check=True,
         env=env,
     )
@@ -190,8 +219,8 @@ def main() -> int:
             "dotnet": tool_version(["dotnet", "--version"]),
             "flags": wasm_flags[:-1],
         },
-        build_url=args.build_url,
-        commit=resolve_short_commit(args.commit, repo_root),
+        build_url=build_url,
+        commit=commit,
     )
     return 0
 

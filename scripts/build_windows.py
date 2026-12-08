@@ -195,6 +195,12 @@ def build_one(
     print(f"[rc]    {rid} -> {res_file.name}", flush=True)
     subprocess.run(rc_cmd, check=True, env=msvc_env, cwd=build_dir)
 
+    extra_link_flags: list[str] = ["/GUARD:CF"]
+    if rid in ("win-x64", "win-arm64"):
+        extra_link_flags.append("/HIGHENTROPYVA")
+    if rid in ("win-x64", "win-x86"):
+        extra_link_flags.append("/CETCOMPAT")
+
     built_dll = build_dir / "e_sqlite3.dll"
     cl_cmd = [
         cl_exe,
@@ -203,6 +209,7 @@ def build_one(
         "/MT",
         "/GL",
         "/Gy",
+        "/guard:cf",  # Control Flow Guard instrumentation for indirect function-pointer calls
         "/Brepro",  # deterministic object output (no timestamps)
         *msvc_flags,
         "/DSQLITE_API=__declspec(dllexport)",
@@ -217,6 +224,7 @@ def build_one(
         "/OPT:ICF",
         "/DYNAMICBASE",
         "/NXCOMPAT",
+        *extra_link_flags,
         str(res_file),
         f"/IMPLIB:{build_dir / 'e_sqlite3.lib'}",
     ]
@@ -243,7 +251,8 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest from sqlite.org)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
-    parser.add_argument("--build-url", default="", help="CI run URL for embedded FileDescription provenance")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in buildinfo metadata")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Pre-verified SQLite amalgamation .zip")
     parser.add_argument(
         "--rids",
         default="win-x64,win-x86,win-arm64",
@@ -266,11 +275,11 @@ def main() -> int:
 
     print(
         f"[info] Building Windows {selected} e_sqlite3.dll for SQLite {sqlite_version} "
-        f"(pkg={package_version}, commit={commit or 'local'}) via MSVC /MT + /GL /LTCG + VERSIONINFO",
+        f"(pkg={package_version}, commit={commit or 'local'}) via MSVC /MT + /GL /LTCG + /GUARD:CF + VERSIONINFO",
         flush=True,
     )
 
-    sqlite_source = download_amalgamation_info(sqlite_version, args.work_dir)
+    sqlite_source = download_amalgamation_info(sqlite_version, args.work_dir, archive_path=args.source_archive)
     common_flags = load_common_flags(repo_root)
     msvc_flags = convert_flags_to_msvc(common_flags)
 
@@ -292,7 +301,7 @@ def main() -> int:
         args.output,
         "windows",
         source=sqlite_source.to_dict(),
-        toolchain={"compiler": "MSVC /MT /GL /LTCG /Brepro", "flags": msvc_flags, "targets": toolchain},
+        toolchain={"compiler": "MSVC /MT /GL /LTCG /guard:cf /Brepro", "flags": msvc_flags, "targets": toolchain},
         build_url=build_url,
         commit=commit,
     )

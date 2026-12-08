@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build SQLite amalgamation for macOS, MacCatalyst, iOS, and iOS Simulator via Xcode."""
+"""Compile SQLite amalgamation into macOS, MacCatalyst, iOS, and iOS Simulator native binaries."""
 
 from __future__ import annotations
 
@@ -33,6 +33,11 @@ MACHO_MAGICS = {
     b"\xca\xfe\xba\xbe",
 }
 
+APPLE_VISIBILITY_FLAGS: tuple[str, ...] = (
+    "-fvisibility=hidden",
+    '-DSQLITE_API=__attribute__((visibility("default")))',
+)
+
 
 def xcrun_sdk_path(sdk: str) -> str:
     return subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
@@ -46,6 +51,12 @@ def validate_macho(path: Path) -> None:
 def validate_archive(path: Path) -> None:
     if path.read_bytes()[:8] != b"!<arch>\n":
         raise RuntimeError(f"{path} is not a valid static archive (.a)")
+
+
+def format_macho_versions(sqlite_version: str) -> tuple[str, str]:
+    """Format Mach-O -current_version (X.Y.Z, each <=65535/255) and -compatibility_version."""
+    major, minor, patch, _ = parse_version_quad(sqlite_version)
+    return f"{major}.{min(minor, 255)}.{min(patch, 255)}", f"{major}.0.0"
 
 
 def build_dylib(
@@ -66,10 +77,7 @@ def build_dylib(
     out_dir = output_root / "runtimes" / rid / "native"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_dylib = out_dir / "libe_sqlite3.dylib"
-
-    major, minor, patch, _rev = parse_version_quad(sqlite_version)
-    current_ver = f"{major}.{minor}.{patch}"
-    compat_ver = f"{major}.0.0"
+    current_ver, compat_ver = format_macho_versions(sqlite_version)
 
     provenance_c = write_apple_provenance_c(
         work_dir / "provenance" / rid / "provenance.c",
@@ -90,6 +98,7 @@ def build_dylib(
         "-dynamiclib",
         "-fPIC",
         f"-ffile-prefix-map={work_dir.resolve()}=.",
+        *APPLE_VISIBILITY_FLAGS,
         *extra_flags,
         *common_flags,
         "-install_name",
@@ -156,6 +165,7 @@ def build_static_a(
         "clang",
         "-c",
         prefix_map,
+        *APPLE_VISIBILITY_FLAGS,
         *extra_flags,
         *common_flags,
         "-DSQLITE_OMIT_LOAD_EXTENSION=1",
@@ -191,7 +201,8 @@ def main() -> int:
     parser.add_argument("--version", default="", help="SQLite version (default: latest)")
     parser.add_argument("--package-version", default="", help="NuGet package version (defaults to --version)")
     parser.add_argument("--commit", default="", help="Git commit SHA for embedded provenance comment")
-    parser.add_argument("--build-url", default="", help="CI run URL for embedded provenance comment")
+    parser.add_argument("--build-url", default="", help="CI run URL recorded in buildinfo metadata")
+    parser.add_argument("--source-archive", type=Path, default=None, help="Pre-verified SQLite amalgamation .zip")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for runtimes/")
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Working directory")
     parser.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 2, 4)), help="Parallel build jobs")
@@ -202,7 +213,7 @@ def main() -> int:
     package_version = args.package_version or version
     commit = resolve_short_commit(args.commit, repo_root)
     build_url = resolve_build_url(args.build_url)
-    source = download_amalgamation_info(version, args.work_dir)
+    source = download_amalgamation_info(version, args.work_dir, archive_path=args.source_archive)
     sqlite3_c = source.sqlite3_c
     common_flags = load_common_flags(repo_root)
 
@@ -248,7 +259,7 @@ def main() -> int:
                 sdk: tool_version(["xcrun", "--sdk", sdk, "--show-sdk-version"])
                 for sdk in ("macosx", "iphoneos", "iphonesimulator")
             },
-            "flags": common_flags,
+            "flags": [*APPLE_VISIBILITY_FLAGS, *common_flags],
         },
         build_url=build_url,
         commit=commit,

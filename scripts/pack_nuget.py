@@ -143,7 +143,7 @@ def build_nuget_readme(src_readme: Path, pkg_version: str, sqlite_version: str) 
     if "<version>" in content or "<sqlite-version>" in content:
         raise RuntimeError("Unreplaced <version> or <sqlite-version> placeholder remained in NuGet README.md")
 
-    relative_links = re.findall(r"\[[^\]]+\]\((LICENSE|build/common-flags\.txt)\)", content)
+    relative_links = re.findall(r"\[[^\]]+\]\((?!https?://|#)([^)]+)\)", content)
     if relative_links:
         raise RuntimeError(
             f"NuGet README.md contains relative links unsupported by NuGet.org: {relative_links}"

@@ -730,7 +730,7 @@ jobs:
 
           # 1b. Regression: net48 Platform=AnyCPU + PlatformTarget=x86 + Prefer32Bit=false -> must resolve single Flat win-x86 DLL
           $outPtX86 = "work/out-net48-pt-x86"
-          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:PlatformTarget=x86 -p:Prefer32Bit=false -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outPtX86
+          dotnet build --no-restore --no-incremental tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:PlatformTarget=x86 -p:Prefer32Bit=false -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -o $outPtX86
           if ($LASTEXITCODE -ne 0) { throw "Build net48 PlatformTarget=x86 failed" }
           $ptX86Files = @(Get-SqliteOutputs $outPtX86)
           if ($ptX86Files.Count -ne 1 -or $ptX86Files[0] -ne "e_sqlite3.dll") {
@@ -741,7 +741,7 @@ jobs:
 
           # 2. net48 AnyCPU + Layout=Runtimes
           $outNetFxRuntimes = "work/out-net48-runtimes"
-          dotnet build --no-restore tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:SQLite3NativeLayout=Runtimes -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -p:Prefer32Bit=false -o $outNetFxRuntimes
+          dotnet build --no-restore --no-incremental tests/SmokeTest/SmokeTest.csproj -p:TestTargetFramework=net48 -p:SQLite3NativeLayout=Runtimes -p:NativePackageId=$pkgId -p:NativePackageVersion=$pkgVer -p:Prefer32Bit=false -o $outNetFxRuntimes
           if ($LASTEXITCODE -ne 0) { throw "Build net48 Layout=Runtimes failed" }
           $netFxRuntimeFiles = @(Get-SqliteOutputs $outNetFxRuntimes)
           $expectedNetFxRuntimes = @("runtimes/win-arm64/native/e_sqlite3.dll", "runtimes/win-x64/native/e_sqlite3.dll", "runtimes/win-x86/native/e_sqlite3.dll")

@@ -67,7 +67,7 @@ def validate_elf(path: Path) -> None:
 
 def ndk_revision(ndk_bin: Path) -> str:
     # <ndk>/toolchains/llvm/prebuilt/<host>/bin -> <ndk>/source.properties
-    props = ndk_bin.parents[3] / "source.properties"
+    props = ndk_bin.parents[4] / "source.properties"
     if props.is_file():
         for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("Pkg.Revision"):

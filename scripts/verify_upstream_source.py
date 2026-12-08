@@ -100,7 +100,7 @@ def update_lock(record: dict, path: Path = SOURCE_LOCK_FILE) -> None:
     data["versions"] = dict(
         sorted(data["versions"].items(), key=lambda kv: tuple(int(x) for x in kv[0].split(".")), reverse=True)
     )
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def main() -> int:

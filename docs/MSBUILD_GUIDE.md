@@ -1,60 +1,105 @@
-# Controlling Native Asset Copying (MSBuild)
+# MSBuild Copy & Layout Guide
 
-![MSBuild Native Asset Layout Modes](assets/msbuild-layouts.png)
+[← README](../README.md) · **MSBuild Guide** · [WASM, iOS & NativeAOT](WASM_AND_AOT.md) · [Verifiable Builds](VERIFIABLE_BUILDS.md)
 
-By default (`Auto`), `.NET 5+` follows standard SDK rules and `.NET Framework 4.7.1+` copies `e_sqlite3.dll` to the output root (`Flat`) for concrete platforms (`Platform` or `PlatformTarget`) or `x64/`, `x86/`, `arm64/` side-by-side (`ArchFolders`) for `AnyCPU`.
+![MSBuild Native Asset Layout Modes](assets/msbuild-layouts.webp)
 
-Versioned and distro-specific RIDs (such as `fedora.41-x64`, `alpine.3.21-x64`, `win10-x64`, or `osx.15-arm64`) automatically fall back to their matching portable RID (`linux-x64`, `linux-musl-x64`, `win-x64`, `osx-arm64`).
+`SQLite3.NativeAssets` works out of the box (`Auto`) across direct and transitive `PackageReference` projects as well as `.NET Framework 4.7.1+`.
 
-## Scenario Cheat Sheet
+## 1. Default `Auto` Behavior
 
-| What you want | Property to set | Output |
+| Target | Build Command | Output Layout |
 | :--- | :--- | :--- |
-| Default behavior | *(none / `Auto`)* | `.NET 5+`: `runtimes/<rid>/native/` (or single RID on publish); `.NET Framework`: `Flat` (x64/x86/ARM64) or `ArchFolders` (`AnyCPU`) |
-| Minimal output (only current/target arch) | `<SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>` | Single matching native binary in output root |
-| Ship only specific RIDs side-by-side | `<SQLite3NativeRids>win-x64;linux-x64</SQLite3NativeRids>` | Only the listed RIDs copied on both build & publish |
-| Use `runtimes/win-*/native/` on `.NET Framework AnyCPU` | `<SQLite3NativeLayout>Runtimes</SQLite3NativeLayout>` | `runtimes/win-{x64,x86,arm64}/native/e_sqlite3.dll` |
-| Disable automatic copying (and WASM linking) | `<SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>` | No `e_sqlite3` binaries copied or linked |
+| **`.NET 5` – `.NET 11+`** | `dotnet build` / `publish` (no `-r`) | `runtimes/<rid>/native/<binary>` |
+| **`.NET 5` – `.NET 11+`** | `dotnet build -r <rid>` / `publish -r <rid>` | Single `<binary>` for target RID |
+| **`.NET Framework`** | `AnyCPU` (no concrete `PlatformTarget`) | `x64/`, `x86/`, `arm64/` (`ArchFolders`) |
+| **`.NET Framework`** | `x64` / `x86` / `ARM64` (`Platform` or `PlatformTarget`) | `e_sqlite3.dll` in output root (`Flat`) |
+| **`browser-wasm`** | `<WasmBuildNative>true</WasmBuildNative>` | Statically linked (`no wwwroot .a leak`) |
+| **`.NET for iOS`** | Standard iOS build / publish | Statically linked (`e_sqlite3.a`) |
 
-## MSBuild Properties Reference
+## 2. MSBuild Properties
 
-| Property | Supported Values | Default | Notes |
+| Property | Values | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `SQLite3NativeCopyMode` | `Auto`, `Single` (`RuntimeOnly`), `All`, `None` | `Auto` | `Single` / `RuntimeOnly` narrows output to one matching RID; `All` copies all architectures side-by-side. |
-| `SQLite3NativeRids` | Semicolon-separated RIDs (e.g. `win-x64;win-arm64`) | *(empty)* | Trims unused binaries in both `dotnet build` and `dotnet publish` (on CLI, separate with `\|` or `%3B`). |
-| `SQLite3NativeLayout` | `Auto`, `ArchFolders`, `Runtimes`, `Flat` | `Auto` | `ArchFolders`: `x64/`, `x86/`, `arm64/` (default for `.NET Framework AnyCPU`); `Runtimes`: `runtimes/<rid>/native/`; `Flat`: output root (single RID only). |
+| `SQLite3NativeCopyMode` | `Auto`, `Single` (`RuntimeOnly`), `All`, `None` | `Auto` | Select active RID only, all RIDs, or disable |
+| `SQLite3NativeLayout` | `Auto`, `Flat`, `Runtimes`, `ArchFolders` | `Auto` | Override output folder structure |
+| `SQLite3NativeRids` | `win-x64;linux-x64` (`\|` or `,` on CLI) | *(empty)* | Keep only listed RIDs on build & publish |
 
-## Configuration Examples
+### Common Recipes
 
 ```xml
-<!-- Minimal output directory: keep only the single matching architecture -->
+<!-- Single matching binary in output root -->
 <PropertyGroup>
   <SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>
 </PropertyGroup>
 ```
 
 ```xml
-<!-- Multi-platform trimming: ship only Windows x64, Windows ARM64, and Linux x64 -->
+<!-- Ship only selected RIDs -->
 <PropertyGroup>
-  <SQLite3NativeRids>win-x64;win-arm64;linux-x64</SQLite3NativeRids>
+  <SQLite3NativeRids>win-x64;win-arm64;linux-x64;linux-musl-x64</SQLite3NativeRids>
 </PropertyGroup>
 ```
 
 ```xml
-<!-- .NET Framework AnyCPU: switch from x64/x86/arm64 folders to runtimes/ layout -->
+<!-- .NET Framework AnyCPU: switch from x64/x86/arm64 to runtimes/win-*/native/ -->
 <PropertyGroup>
   <SQLite3NativeLayout>Runtimes</SQLite3NativeLayout>
 </PropertyGroup>
 ```
 
 ```xml
-<!-- Disable automatic copying (and browser-wasm NativeFileReference injection) -->
+<!-- Disable native copy (and browser-wasm NativeFileReference) -->
 <PropertyGroup>
   <SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>
 </PropertyGroup>
 ```
 
-## `.NET Framework` Notes
+```bash
+# CLI tip: use '|' or ',' so shells do not split ';'
+dotnet build -p:SQLite3NativeRids="win-x64|linux-x64|osx-arm64"
+```
 
-- **AnyCPU + `PlatformTarget`**: Both `Platform` and `PlatformTarget` are reconciled on `.NET Framework`. Setting `Platform=AnyCPU` with `PlatformTarget=x86` and `Prefer32Bit=false` automatically switches from `ArchFolders` to a single `win-x86` `e_sqlite3.dll` in the output root.
-- **`SQLitePCLRaw.provider.e_sqlite3` on `.NET Framework`**: Unlike `System.Data.SQLite` 2.0+, `SQLitePCLRaw.provider.e_sqlite3` uses plain `[DllImport("e_sqlite3")]` without probing `x64/` / `x86/` / `runtimes/` subfolders on `.NET Framework`. Target a concrete platform (`x64`, `x86`, or `ARM64`), set `<SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>`, or preload `e_sqlite3.dll` manually before opening a connection.
+## 3. Distro & Versioned RID Fallback
+
+Non-portable SDK and OS RIDs automatically resolve to packaged portable RIDs:
+
+| Input RID | Resolved RID |
+| :--- | :--- |
+| `win10-x64`, `win11-arm64` | `win-x64`, `win-arm64` |
+| `osx.15-arm64`, `macos-x64` | `osx-arm64`, `osx-x64` |
+| `alpine.3.21-x64`, `alpine-arm64` | `linux-musl-x64`, `linux-musl-arm64` |
+| `fedora.41-x64`, `rhel.9-arm64`, `ubuntu.24.04-x64`, `arch-x64`, `uos.20-mips64` | `linux-x64`, `linux-arm64`, `linux-mips64` |
+
+## 4. `.NET Framework` Notes
+
+- **`AnyCPU` + `PlatformTarget`**: Setting `Platform=AnyCPU` with `<PlatformTarget>x86</PlatformTarget>` (`Prefer32Bit=false`) automatically emits a single `win-x86` `e_sqlite3.dll` in the output root.
+- **Intermediate class libraries**: If an `AnyCPU` class library is referenced by an `x64`-only `.exe`, set `<SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>` in the class library so `x64/` + `x86/` + `arm64/` folders do not flow into the `.exe` output.
+- **`SQLitePCLRaw` on `AnyCPU`**: `System.Data.SQLite` probes `x64/` and `x86/` automatically, whereas `SQLitePCLRaw.provider.e_sqlite3` uses bare `[DllImport("e_sqlite3")]`. Either set `<SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>`, or point Windows to the active subfolder before `SetProvider`:
+
+```csharp
+if (RuntimeInformation.FrameworkDescription.StartsWith(".NET Framework", StringComparison.OrdinalIgnoreCase))
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetDllDirectory(string lpPathName);
+
+    string arch = RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.Arm64 => "arm64",
+        Architecture.X86   => "x86",
+        _                  => "x64",
+    };
+    SetDllDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, arch));
+}
+SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
+```
+
+## 5. Troubleshooting
+
+| Symptom | Fix |
+| :--- | :--- |
+| `DllNotFoundException` on NetFx `AnyCPU` + `Microsoft.Data.Sqlite` | Set `SQLite3NativeCopyMode=Single` or call `SetDllDirectory` above |
+| `BadImageFormatException` (`0x8007000B`) | Match `PlatformTarget` bitness or remove hardcoded `SQLite3NativeRids` |
+| `Flat cannot be used with multiple RIDs` | Pair `SQLite3NativeLayout=Flat` with `SQLite3NativeCopyMode=Single` |
+| Blazor `WorkloadManifest.targets` `NativeFileReference` warning | Enable `<WasmBuildNative>true</WasmBuildNative>` or set `SQLite3NativeCopyMode=None` |
+| Old layout files remain when re-running `dotnet build -o <dir>` | Clean `<dir>` or pass `--no-incremental` |

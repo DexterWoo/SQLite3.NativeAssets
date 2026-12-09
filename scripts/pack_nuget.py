@@ -225,8 +225,12 @@ def main() -> int:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_bytes(b"")
 
-    # Copy shared MSBuild targets
+    # Copy shared MSBuild targets & NuGet package icon
     pkg_templates = repo_root / "build" / "package"
+    icon_src = pkg_templates / "icon.png"
+    if not icon_src.is_file():
+        raise RuntimeError(f"Package icon not found: {icon_src}")
+    shutil.copy2(icon_src, args.staging / "icon.png")
     shutil.copytree(pkg_templates / "buildCommon", args.staging / "buildCommon")
 
     # Copy MSBuild targets symmetrically into BOTH build/ and buildTransitive/ for net471 and netstandard2.0
@@ -261,6 +265,7 @@ def main() -> int:
     file_entries: list[str] = [
         '    <file src="LICENSE.txt" target="LICENSE.txt" />',
         '    <file src="README.md" target="README.md" />',
+        '    <file src="icon.png" target="icon.png" />',
     ]
     for folder in ("lib", "build", "buildTransitive", "buildCommon", "runtimes"):
         root = args.staging / folder

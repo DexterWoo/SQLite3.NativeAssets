@@ -7,6 +7,7 @@
     <authors>DexterWoo</authors>
     <license type="file">LICENSE.txt</license>
     <readme>README.md</readme>
+    <icon>icon.png</icon>
     <projectUrl>https://github.com/DexterWoo/SQLite3.NativeAssets</projectUrl>
     $repository$
     <releaseNotes>https://github.com/DexterWoo/SQLite3.NativeAssets/releases/tag/v$version$</releaseNotes>

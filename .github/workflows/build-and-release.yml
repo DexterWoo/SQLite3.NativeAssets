@@ -1050,6 +1050,7 @@ jobs:
       - name: Prepare GitHub Release notes
         if: needs.resolve-version.outputs.create_release == 'true'
         env:
+          PKG_ID: ${{ env.PACKAGE_ID }}
           PKG_VER: ${{ needs.resolve-version.outputs.package_version }}
           SQLITE_VER: ${{ needs.resolve-version.outputs.sqlite_version }}
           SRC_ARCHIVE: ${{ needs.resolve-version.outputs.source_archive_name }}
@@ -1064,17 +1065,20 @@ jobs:
 
           tag_notes=""
           if git rev-parse --verify -q "refs/tags/${tag_name}" >/dev/null \
-            && [[ "$(git cat-file -t "refs/tags/${tag_name}")" == "tag" ]]; then
+             && [[ "$(git cat-file -t "refs/tags/${tag_name}")" == "tag" ]]; then
             tag_notes="$(
               git for-each-ref --format='%(contents)' "refs/tags/${tag_name}" \
-                | sed '/^-----BEGIN PGP SIGNATURE-----$/,$d' \
+                | sed -E '/^-----BEGIN (PGP|SSH) SIGNATURE-----$/,$d' \
                 | awk 'NR==1{buf=""} {lines[NR]=$0} END{
-                    s=1; while(s<=NR && lines[s]=="") s++;
-                    e=NR; while(e>=s && lines[e]=="") e--;
-                    for(i=s;i<=e;i++) print lines[i]
-                  }'
+                  s=1; while(s<=NR && lines[s]=="") s++;
+                  e=NR; while(e>=s && lines[e]=="") e--;
+                  for(i=s;i<=e;i++) print lines[i]
+                }'
             )"
           fi
+
+          releaselog_url="https://sqlite.org/releaselog/${SQLITE_VER//./_}.html"
+          nupkg_name="${PKG_ID}.${PKG_VER}.nupkg"
 
           pinned_note=""
           if [[ "$SRC_PINNED" == "true" ]]; then
@@ -1082,21 +1086,28 @@ jobs:
           fi
 
           {
-            echo "Cross-platform native SQLite binaries (\`e_sqlite3\`) for **SQLite ${SQLITE_VER}**, compiled from the official \`sqlite.org\` amalgamation with one aligned set of compile options."
+            echo "Cross-platform native SQLite binaries (\`e_sqlite3\`) for **[SQLite ${SQLITE_VER}](${releaselog_url})**, compiled from the official \`sqlite.org\` amalgamation with one aligned set of compile options."
             echo
             if [[ -n "$tag_notes" ]]; then
               printf '%s\n\n' "$tag_notes"
+            else
+              printf '### Upstream SQLite Release Notes\n\n'
+              printf -- '- Official upstream changelog & engine changes: **[SQLite %s Release Log →](%s)**\n\n' "$SQLITE_VER" "$releaselog_url"
             fi
             cat <<EOF
           ### Verifiable Build & Self-Contained Source Archive
+
           - **Archived source**: \`${SRC_ARCHIVE}\` (SHA3-256 \`${SRC_SHA3}\`, SHA-256 \`${SRC_SHA256}\`)
           - **Upstream check-in**: \`${SRC_ID}\` cross-verified across \`sqlite.org\`, \`sqlite.org\` Fossil, and \`github.com/sqlite/sqlite\`${pinned_note}
           - **Bit-for-bit reproducible**: all 32 binaries compiled twice on separate fresh runners and matched before packing
-          - **SLSA v1 provenance**: Sigstore Rekor attestations cover the \`.nupkg\`, \`manifest.json\`, \`${SRC_ARCHIVE}\`, and all 32 native binaries ([CI run](${BUILD_URL}))
+          - **SLSA v1 provenance**: Sigstore Rekor attestations cover \`${nupkg_name}\`, \`manifest.json\`, \`${SRC_ARCHIVE}\`, and all 32 native binaries ([CI run](${BUILD_URL}))
 
           \`\`\`bash
+          # Verify downloaded package or any extracted binary immediately (no git clone needed)
+          gh attestation verify ${nupkg_name} --repo ${GITHUB_REPOSITORY}
+
+          # Full 4-source upstream + NuGet.org parity audit (from a repo checkout)
           python scripts/verify_release.py --version ${PKG_VER} --all-files
-          gh attestation verify <file> --repo ${GITHUB_REPOSITORY}
           \`\`\`
           EOF
           } > release-notes.md

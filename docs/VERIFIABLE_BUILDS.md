@@ -68,7 +68,7 @@ strings -a ./e_sqlite3.a | grep NativeAssets           # Browser WASM
 
 ## 4. Runtime Hardening (SQLITE_DBCONFIG_DEFENSIVE)
 
-For drop-in parity with official `sqlite.org` builds, `SQLITE_ENABLE_DBPAGE_VTAB` and `SQLITE_USE_URI=1` are enabled (dynamic extension loading stays off unless `sqlite3_enable_load_extension` is explicitly called). When running untrusted SQL, enable **Defensive Mode** (`1010`) so `sqlite_dbpage` stays strictly read-only:
+`SQLITE_ENABLE_DBPAGE_VTAB` and `SQLITE_USE_URI=1` are enabled by default; dynamic extension loading stays off unless `sqlite3_enable_load_extension` is called. Before running untrusted SQL, turn on **Defensive Mode** (`SQLITE_DBCONFIG_DEFENSIVE`, `1010`) so `sqlite_dbpage` remains read-only:
 
 ```csharp
 using Microsoft.Data.Sqlite;

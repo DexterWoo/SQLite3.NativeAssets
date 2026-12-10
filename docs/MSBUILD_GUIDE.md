@@ -42,7 +42,7 @@
 ```
 
 ```xml
-<!-- .NET Framework AnyCPU: emit runtimes/win-*/native/ instead of x64/x86/arm64 -->
+<!-- .NET Framework AnyCPU (e.g. UseSystemDataSQLiteNativePreloader=true): emit runtimes/win-*/native/ instead of x64/x86/arm64 -->
 <PropertyGroup>
   <SQLite3NativeLayout>Runtimes</SQLite3NativeLayout>
 </PropertyGroup>
@@ -75,6 +75,7 @@ Non-portable SDK and OS RIDs map automatically to packaged portable RIDs:
 
 - **AnyCPU + PlatformTarget**: `Platform=AnyCPU` with `<PlatformTarget>x86</PlatformTarget>` (`Prefer32Bit=false`) resolves cleanly to a flat `win-x86` `e_sqlite3.dll`.
 - **Intermediate class libraries**: If an `AnyCPU` library is referenced by an `x64`-only `.exe`, set `<SQLite3NativeCopyMode>None</SQLite3NativeCopyMode>` on the library so `x64/` + `x86/` + `arm64/` folders do not flow into the `.exe` output.
+- **`System.Data.SQLite` native preloader**: `UseSystemDataSQLiteNativePreloader=true` looks in `runtimes/win-*/native/`, whereas `Auto` outputs `x64/`, `x86/`, and `arm64/` on .NET Framework `AnyCPU`; set `<SQLite3NativeLayout>Runtimes</SQLite3NativeLayout>` to match that layout.
 - **SQLitePCLRaw on AnyCPU**: `System.Data.SQLite` probes `x64/` and `x86/` natively, whereas `SQLitePCLRaw.provider.e_sqlite3` calls bare `[DllImport("e_sqlite3")]`. Either set `<SQLite3NativeCopyMode>Single</SQLite3NativeCopyMode>`, or register the active architecture directory before `SetProvider`:
 
 ```csharp

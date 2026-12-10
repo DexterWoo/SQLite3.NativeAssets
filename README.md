@@ -1,4 +1,4 @@
-![SQLite3.NativeAssets — Drop-In e_sqlite3 Native Binaries for .NET](https://raw.githubusercontent.com/DexterWoo/SQLite3.NativeAssets/main/docs/assets/hero-banner.webp)
+![SQLite3.NativeAssets — Verifiable e_sqlite3 Native Builds for .NET](https://raw.githubusercontent.com/DexterWoo/SQLite3.NativeAssets/main/docs/assets/hero-banner.webp)
 
 <!-- badges:start -->
 [![NuGet Version](https://img.shields.io/nuget/v/SQLite3.NativeAssets.svg?logo=nuget)](https://www.nuget.org/packages/SQLite3.NativeAssets)
@@ -7,7 +7,9 @@
 [![License: Public Domain / Unlicense](https://img.shields.io/badge/License-Public%20Domain%20%2F%20Unlicense-blue.svg)](https://github.com/DexterWoo/SQLite3.NativeAssets/blob/main/LICENSE)
 <!-- badges:end -->
 
-Reproducible `e_sqlite3` native builds synced automatically from [sqlite.org](https://sqlite.org/), verified bit-for-bit across dual isolated CI runners, and attested via Sigstore Rekor.
+Native `e_sqlite3` builds of SQLite 3.55.0 for .NET. Each GitHub Release publishes the official [sqlite.org](https://sqlite.org/) amalgamation, all 32 binaries, and Sigstore attestations together, so anyone can verify the package or rebuild a platform and compare SHA-256 digests.
+
+`USE_URI`, `dbstat`, `percentile()`, and `carray` are enabled by default. Browser WASM static libraries cover `net8.0` through `net11.0`, and native file copying can be trimmed or disabled with `SQLite3NativeRids` and `SQLite3NativeCopyMode`.
 
 **[MSBuild & Trimming Guide](https://github.com/DexterWoo/SQLite3.NativeAssets/blob/main/docs/MSBUILD_GUIDE.md)** · **[Blazor WASM, iOS & NativeAOT](https://github.com/DexterWoo/SQLite3.NativeAssets/blob/main/docs/WASM_AND_AOT.md)** · **[Verifiable Builds & Hardening](https://github.com/DexterWoo/SQLite3.NativeAssets/blob/main/docs/VERIFIABLE_BUILDS.md)**
 
@@ -22,14 +24,22 @@ Reproducible `e_sqlite3` native builds synced automatically from [sqlite.org](ht
 </ItemGroup>
 ```
 
-### Migrate from SourceGear.sqlite3
+### Use this package instead of SourceGear.sqlite3
 
 ```diff
  <ItemGroup>
--  <PackageReference Include="SourceGear.sqlite3" Version="3.53.4" />
+-  <PackageReference Include="SourceGear.sqlite3" Version="3.55.0" />
 +  <PackageReference Include="SQLite3.NativeAssets" Version="3.*" />
  </ItemGroup>
 ```
+
+This is a separate build with different compile options, not a byte-for-byte or behavior-identical replacement.
+
+- Enabled here, and not in `SourceGear.sqlite3` 3.55.0: URI filenames (`USE_URI`), `dbstat`, `percentile()`, `carray`, `sqlite_dbpage`, RBU, and the statement/bytecode virtual tables.
+- Enabled in `SourceGear.sqlite3` 3.55.0, and not here: foreign keys on by default (`DEFAULT_FOREIGN_KEYS=1`), double-quoted strings treated strictly as identifiers (`DQS=0`), and `LIKE` not matching BLOBs (`LIKE_DOESNT_MATCH_BLOBS`).
+- When running untrusted SQL, enable `SQLITE_DBCONFIG_DEFENSIVE` so `sqlite_dbpage` stays read-only.
+- `SQLitePCLRaw.bundle_e_sqlite3` 3.0.5 pulls package ID `SQLite`; reference `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.provider.e_sqlite3`, and `SQLite3.NativeAssets` instead of that bundle.
+- `System.Data.SQLite`'s native preloader (`UseSystemDataSQLiteNativePreloader=true`) looks in `runtimes/win-*/native/`, which requires `<SQLite3NativeLayout>Runtimes</SQLite3NativeLayout>` on .NET Framework `AnyCPU`.
 
 ### Microsoft.Data.Sqlite.Core
 

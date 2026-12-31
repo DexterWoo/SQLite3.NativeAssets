@@ -17,6 +17,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -33,21 +34,55 @@ from sqlite_upstream import (
 )
 
 FOSSIL_RSS_URL = "https://sqlite.org/src/timeline.rss?tag={tag}&n=1"
+FOSSIL_INFO_URL = "https://sqlite.org/src/info/{tag}"
 GITHUB_MIRROR_URL = "https://raw.githubusercontent.com/sqlite/sqlite/{tag}/manifest.uuid"
 _HEX64 = re.compile(r"\b([0-9a-f]{64})\b")
+_FOSSIL_HASH_CI_RE = re.compile(r'<span[^>]*\bid=["\']hash-ci["\'][^>]*>(.*?)</span>', re.IGNORECASE | re.DOTALL)
 
 
-def fossil_checkin(version: str) -> str:
+def _parse_fossil_info_html(html: str, tag: str) -> str:
+    if tag not in html:
+        raise RuntimeError(f"Fossil info page did not reference tag '{tag}'")
+    match = _FOSSIL_HASH_CI_RE.search(html)
+    if match:
+        cleaned = re.sub(r"<[^>]+>", "", match.group(1)).strip()
+        hex_match = _HEX64.fullmatch(cleaned)
+        if hex_match:
+            return hex_match.group(1)
+    raise RuntimeError(f"Fossil info page for '{tag}' did not expose a 64-hex check-in hash")
+
+
+def fossil_checkin(version: str, retries: int = 3) -> str:
     tag = f"version-{version}"
-    xml_text = http_get_bytes(FOSSIL_RSS_URL.format(tag=urllib.parse.quote(tag))).decode("utf-8", "replace")
-    for item in ET.fromstring(xml_text).iter("item"):
-        title = item.findtext("title", default="")
-        if tag not in title:
+    rss_url = FOSSIL_RSS_URL.format(tag=urllib.parse.quote(tag))
+    last_parse_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        xml_text = http_get_bytes(rss_url).decode("utf-8", "replace")
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as exc:
+            # Fossil occasionally responds with an HTML maintenance/rate-limit page instead of RSS XML.
+            last_parse_err = exc
+            if attempt < retries:
+                time.sleep(2**attempt)
             continue
-        match = _HEX64.search(item.findtext("guid", default="") or item.findtext("link", default=""))
-        if match:
-            return match.group(1)
-    raise RuntimeError(f"Fossil timeline has no check-in tagged '{tag}'")
+        for item in root.iter("item"):
+            title = item.findtext("title", default="")
+            if tag not in title:
+                continue
+            match = _HEX64.search(item.findtext("guid", default="") or item.findtext("link", default=""))
+            if match:
+                return match.group(1)
+        raise RuntimeError(f"Fossil timeline has no check-in tagged '{tag}'")
+
+    info_url = FOSSIL_INFO_URL.format(tag=urllib.parse.quote(tag))
+    try:
+        info_html = http_get_bytes(info_url).decode("utf-8", "replace")
+        return _parse_fossil_info_html(info_html, tag)
+    except Exception as fallback_exc:
+        raise RuntimeError(
+            f"Fossil RSS returned invalid XML ({last_parse_err}) and HTML fallback failed ({fallback_exc})"
+        ) from last_parse_err
 
 
 def github_mirror_checkin(version: str) -> str:
